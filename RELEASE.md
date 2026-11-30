@@ -28,3 +28,13 @@ Browser caches are per site. A device that downloaded weights on swarmllm.ai dow
 6. Merge to `main`. Vercel deploys production. A manual `npx vercel deploy --prod` is only for emergencies.
 
 Versioning: the app has been `MAJOR.MINOR.PATCH` since 1.0.0 (2026-09-27). The peer protocol has its own number (`PROTOCOL` in `room/transport.js`, 4 since before 1.0.0), and `@pooled/cli` and `@pooled/openclaw` have their own versions.
+
+## Isolated production previews
+
+To enable isolated previews on pooled.run, deploy a separate Vercel project with `preview-host` as its root. Use HTTPS and a different registrable site so the browser can run the relay in a separate process. A subdomain such as `preview.pooled.run` shares the room's site.
+
+Set the `preview-origin` meta in `p2p.html` to the deployed relay origin. If production and staging use different relays, set an entry such as `pooled.run=https://<deployed-preview-host>` for each room hostname. Include each room origin in the relay's `frame-ancestors` directive in `preview-host/vercel.json`.
+
+Run `npm run check:preview` on the configured release candidate. For another hostname, run `npm run check:preview -- p2p.html room.example.com preview-host/vercel.json`. The command checks the room HTML and relay configuration and exits with an error when the production meta is empty. A self-hosted room can leave the meta empty to use local previews.
+
+In the deployed room, run a preview, verify that a hung preview times out, and then confirm a healthy preview loads.
