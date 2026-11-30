@@ -33,7 +33,7 @@ A generated token on the 27B = ~111 ms on the GB10: **82 ms streaming 15 GB of w
 5. **Load-time repacking.** The file interleaves `[scale][nibbles]`; at load they are split into a nibble array and a scale array so trick 1's stripes are contiguous. Layout, not compression.
 6. **`unpack4xU8` / `unpack4xI8` dequant (neutral on NVIDIA, kept for Metal/Android).** One instruction per four packed bytes instead of shift/mask/convert per element; a runtime probe compiles a one-line shader and falls back to the shift form where the builtins are missing.
 7. **vec4 aliased binding views.** The same buffer is declared as `array<u32>` for one entry point and `array<vec4<f32>>` for another; legal as long as no single entry point references both views.
-8. **Device autotune (~1 s at load).** Times `(WG, ROWS)` candidates on the actual GPU and keeps the winner with a 3% noise guard. The GB10 prefers (64, 4).
+8. **Device autotune at load.** For each candidate `(WG, ROWS)`, the GPU computes 17 rows of signed Q4/Q8 test data at a representative input width from the model. The tuner compares each row with a CPU reference, then times the passing shapes with a 3% noise guard. If every candidate fails, the room reports the error and stops loading the shard. The GB10 prefers (64, 4).
 
 ### Fewer passes, fewer bytes moved
 9. **One command submit per token.** All ~900 dispatches of a decode token (1,232 for an 8-column verify pass) are encoded into a single command buffer.
