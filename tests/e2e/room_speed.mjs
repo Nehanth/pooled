@@ -18,6 +18,8 @@
 // Three: the mac and a room node (`pooled join`, packages/room-node, in this process on Dawn: the machine's GPU,
 // the synthetic model from a local model dir) as the pc: the node's card has its part of each token's time from
 // its ai-tele (room/tele.js), not "no timing from this device". NODE=0 skips it (no Dawn / GPU here).
+import { synthCatalogue } from "./synth_catalogue.mjs";
+import { MODELS } from "../../room/models.js";
 import fs from "fs";
 import os from "os";
 import path from "path";
@@ -31,7 +33,7 @@ const SHOTS = arg("shots", "");
 const ROOT = path.resolve(new URL(".", import.meta.url).pathname, "../..");
 const PORT = +arg("port", 8195), SIG = PORT + 1;
 const MODEL_KEY = "qwen3.8-27b";
-const MODEL_URL = "https://huggingface.co/unsloth/Qwen3.8-27B-GGUF/resolve/main/Qwen3.8-27B-Q4_0.gguf";
+const MODEL_URL = MODELS[MODEL_KEY].gguf;
 const PEERJS_URL = "https://cdn.jsdelivr.net/npm/peerjs@1.5.4/dist/peerjs.min.js";
 const UA_PHONE = "Mozilla/5.0 (iPhone; CPU iPhone OS 26_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Mobile/15E148 Safari/604.1";
 
@@ -55,6 +57,7 @@ const modelDir = path.join(tmp, "models");
 fs.mkdirSync(path.join(modelDir, MODEL_KEY), { recursive: true });
 fs.writeFileSync(path.join(modelDir, MODEL_KEY, MODEL_URL.split("/").pop()), modelBytes);
 const extra = { "/engine/autotune.js": path.join(tmp, "autotune.js") };
+extra["/room/models.js"] = synthCatalogue(tmp, MODEL_KEY, modelBytes.length);
 fs.writeFileSync(extra["/engine/autotune.js"], "export async function autotuneCoop() { return { wg: 64, rows: 4, results: [], stub: true }; }\n");
 const srv = serveRepo(PORT, extra);
 const peerDir = findPkg("peer");
