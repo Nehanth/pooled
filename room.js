@@ -60,6 +60,8 @@ import { drawCard } from "./room/card.js";
 import { probe as preflight, deviceKind } from "./room/preflight.js";
 import { pledgeRule, pledgeGB, dealPledgeBytes, afterLoadDeath, offloadFor, ngramFor, storageOf } from "./room/pledge.js";
 import { computeScreen } from "./room/compute.js";
+import { weightFileBytes } from "./room/models.js";
+import { validateWeightRange } from "./room/weight-range.js";
 import { CACHE_NAME, PREFIX as CACHE_PREFIX, cacheKey, cachedModels, deleteModel } from "./room/weightcache.js";
 import { working, liveWords } from "./room/working.js";
 import { partsFromProg, partsFromSnapshot, progressTracker, etaTracker, roomProgress, packParts, unpackParts, wholePct, stepLine, rowVerb,
@@ -2779,6 +2781,10 @@ async function getWeightCache() {
   return weightCache;
 }
 async function rangeFetch(url, lo, hi, noCache = false) {
+  const expectedBytes = weightFileBytes(url);
+  // Header probes can request more than a small model contains. Normalize before
+  // cache/peer lookup so every source uses the same complete range.
+  if (expectedBytes != null) hi = Math.min(hi, expectedBytes - 1);
   const c = await getWeightCache();
   const key = cacheKey(url, lo, hi);
   if (c && !noCache) {
@@ -2815,8 +2821,12 @@ async function rangeFetch(url, lo, hi, noCache = false) {
   try { r = await fetch(url, { headers: { Range: `bytes=${lo}-${hi}` } }); }
   catch { throw new FetchError(0, url); }   // offline, CORS or a blocked host: no status to go on
   if (r.status !== 206) throw new FetchError(r.status, url);
+  r = validateWeightRange(r, lo, hi, expectedBytes);
+  // Unknown self-hosted files can clamp a header probe at EOF. The response is
+  // usable, but does not fill this requested cache key's range.
+  const actualHi = Number(/-(\d+)\//.exec(r.headers.get("content-range"))[1]);
   // phones skip the store (no spare RAM for the copy); Cache API refuses 206s, so store as a plain 200
-  if (c && !myMeta?.phone) storeRange(c, key, r.clone(), hi - lo + 1);
+  if (c && !myMeta?.phone && actualHi === hi) storeRange(c, key, r.clone(), hi - lo + 1);
   return r;
 }
 // Store a range in the weight cache as it streams (no whole-range copy in JS). A body that errors
