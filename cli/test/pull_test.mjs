@@ -183,6 +183,48 @@ test("pull: a server that ignores ranges still works (one connection), and a wro
   } finally { s2.close(); fs.rmSync(d2, { recursive: true, force: true }); }
 });
 
+test("pull: bounded 206 and 416 responses without numeric Content-Range total do not use Content-Length as file size", async () => {
+  let gets = 0;
+  const srv = http.createServer((req, res) => {
+    gets++;
+    const m = /^bytes=(\d+)-(\d*)$/.exec(req.headers.range || "");
+    if (m) {
+      const a = +m[1], b = m[2] ? +m[2] : BODY.length - 1;
+      if (a >= BODY.length) {
+        const msg = "Range Not Satisfiable";
+        res.writeHead(416, { "content-length": Buffer.byteLength(msg) });
+        res.end(msg);
+        return;
+      }
+      const slice = BODY.subarray(a, b + 1);
+      res.writeHead(206, { "content-range": `bytes ${a}-${b}/*`, "content-length": slice.length });
+      res.end(slice);
+      return;
+    }
+    res.writeHead(200, { "content-length": BODY.length });
+    res.end(BODY);
+  });
+  await new Promise((r) => srv.listen(0, "127.0.0.1", r));
+  const base = `http://127.0.0.1:${srv.address().port}`;
+  const dir = tmp();
+  try {
+    // Segmented 206 with Content-Range ".../*" must not treat segment Content-Length as total file size
+    const f = { name: "Fake-Q8.gguf", url: `${base}/Fake-Q8.gguf`, bytes: BODY.length, sha256: SHA, main: true };
+    const r = await pullFile(f, dir, { segments: 4, minSegmentedBytes: 0 });
+    assert.deepEqual(fs.readFileSync(r.path), BODY);
+    assert.equal(gets, 4);
+
+    // 416 with an error body and no Content-Range must fall back to expected bytes instead of re-downloading
+    fs.rmSync(r.path);
+    fs.writeFileSync(r.path + ".part", BODY);
+    gets = 0;
+    const r2 = await pullFile(f, dir, { segments: 1 });
+    assert.equal(gets, 1);
+    assert.equal(r2.bytes, BODY.length);
+    assert.deepEqual(fs.readFileSync(r2.path), BODY);
+  } finally { srv.close(); fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
 test("list and rm: what is here, what is not, partial downloads; rm deletes one model", async () => {
   const { srv, base } = await server();
   const dir = tmp();
