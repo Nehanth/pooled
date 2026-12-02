@@ -80,13 +80,14 @@ export class PullError extends Error {
   constructor(message, type) { super(message); this.type = type; }
 }
 
-// total size from a response: Content-Range's "/total", else Content-Length (+ the offset asked for)
+// total size from a response: Content-Range's "/total", else Content-Length on 200 (or + from on open-ended 206)
 function totalOf(res, from) {
   const cr = res.headers.get("content-range");
   const m = cr && /\/(\d+)\s*$/.exec(cr);
   if (m) return +m[1];
+  if (res.status !== 200 && !(res.status === 206 && from != null)) return null;
   const cl = res.headers.get("content-length");
-  return cl != null && cl !== "" ? +cl + (res.status === 206 ? from : 0) : null;
+  return cl != null && /^\s*\d+\s*$/.test(cl) ? +cl + (res.status === 206 ? from : 0) : null;
 }
 
 async function sha256File(p, onProgress = () => {}) {
@@ -116,7 +117,7 @@ export async function pullFile(f, dir, { fetch = globalThis.fetch, signal, onPro
   let res = await fetch(f.url, { headers: from ? { range: `bytes=${from}-` } : {}, signal, redirect: "follow" });
   if (res.status === 416 && from) {
     // the .part may be whole already (Ctrl-C right after the last byte): the server says how big the file is
-    const total = totalOf(res, 0) ?? f.bytes;
+    const total = totalOf(res, null) ?? f.bytes;
     try { await res.body?.cancel(); } catch {}
     if (total != null && from === total) res = null;
     else { fs.rmSync(part, { force: true }); from = 0; res = await fetch(f.url, { signal, redirect: "follow" }); }
@@ -196,7 +197,7 @@ async function pullSegmented(f, part, { fetch, signal, onProgress, segments }) {
       if (res.ok) { noRanges = true; throw new PullError("no ranges", "no-ranges"); }
       throw new PullError(`${f.name}: the server answered ${res.status}${res.statusText ? ` ${res.statusText}` : ""}`, "http");
     }
-    const said = totalOf(res, 0);
+    const said = totalOf(res, null);
     if (said != null && said !== total) throw Object.assign(new PullError(`${f.name}: the server's file is ${said} bytes, not the ${total} this pooled expects (a different file?)`, "size"), { said });
     for await (const chunk of res.body) {
       const want = g.end - g.start - g.done;
