@@ -235,10 +235,18 @@ test("previous_response_id continues the stored conversation; GET, input_items a
   assert.equal(items.data[0].type, "function_call_output");
   assert.equal(items.first_id, items.data[0].id);
   // an item_reference to a stored item works like the item itself
+  const thirdItemId = JSON.parse(third.body).output[0].id;
   t.bridge.onAsk = room([["text", "ok"]]);
-  const ref = await t.post({ input: [{ type: "item_reference", id: JSON.parse(third.body).output[0].id }, { role: "user", content: "and?" }] });
+  const ref = await t.post({ input: [{ type: "item_reference", id: thirdItemId }, { role: "user", content: "and?" }] });
   assert.equal(ref.status, 200, ref.body);
   assert.deepEqual(t.bridge.asks[3].messages, [{ role: "assistant", text: "You're welcome." }, { role: "user", text: "and?" }]);
+  // deleting the referencing response keeps the referenced item available while its owner is still stored
+  const refId = JSON.parse(ref.body).id;
+  assert.equal((await t.req("DELETE", `/v1/responses/${refId}`)).status, 200);
+  t.bridge.onAsk = room([["text", "still ok"]]);
+  const refAgain = await t.post({ input: [{ type: "item_reference", id: thirdItemId }, { role: "user", content: "still there?" }] });
+  assert.equal(refAgain.status, 200, refAgain.body);
+  assert.deepEqual(t.bridge.asks[4].messages, [{ role: "assistant", text: "You're welcome." }, { role: "user", text: "still there?" }]);
 
   const del = await t.req("DELETE", `/v1/responses/${a.id}`);
   assert.deepEqual(JSON.parse(del.body), { id: a.id, object: "response.deleted", deleted: true });
