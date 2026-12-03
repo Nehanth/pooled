@@ -239,7 +239,8 @@ export function createServer({ bridge, port, token = null, maxQueue = 8, log = (
     const anthropicShape = req.headers["anthropic-version"] != null || (req.headers["x-api-key"] != null && req.headers.authorization == null);
     const id = modelId();
     if (rest) {
-      const want = decodeURIComponent(rest);
+      let want;
+      try { want = decodeURIComponent(rest); } catch { throw bad("invalid URL encoding in model id"); }
       if (!id || want !== id) throw new ApiError("notfound", `model ${want} not found (this room serves ${id || "no model yet"})`);
       if (anthropicShape) json(res, 200, anthropicModels(id, modelLabel(), (bridge.readySince || 0) * 1000).data[0]);
       else json(res, 200, openaiModels(id, bridge.readySince || 0, ctxOf()).data[0]);
@@ -275,10 +276,12 @@ export function createServer({ bridge, port, token = null, maxQueue = 8, log = (
   }
 
   const server = http.createServer(async (req, res) => {
-    const url = new URL(req.url, "http://x");
-    const path = url.pathname.replace(/\/+$/, "") || "/";
-    const adapter = adapterFor(req, path);
+    let adapter = openai;
     try {
+      let url;
+      try { url = new URL(req.url, "http://x"); } catch { throw bad("invalid request URL"); }
+      const path = url.pathname.replace(/\/+$/, "") || "/";
+      adapter = adapterFor(req, path);
       // a web page must not drive this endpoint through the user's browser: foreign Host names (DNS
       // rebinding) and any Origin are refused, and no CORS headers are ever sent
       const host = String(req.headers.host || "").toLowerCase();
