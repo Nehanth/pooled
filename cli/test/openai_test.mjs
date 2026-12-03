@@ -346,3 +346,43 @@ test("chat: the bridge log gives a tool-call turn's real finish reason", async (
     assert.match(t.logs.find((l) => l.includes("41 prompt + 20 tokens")), /tokens, stop, 1 call, 32 reused$/);
   } finally { await t.close(); }
 });
+
+test("normalizeMessages: mid-conversation system notes do not split tool results or break call ordering", async () => {
+  const { normalizeMessages } = await import("../lib/common.js");
+  const calls = [{ id: "call_a", name: "get_weather", args: { city: "Paris" } }, { id: "call_b", name: "get_time", args: { city: "Tokyo" } }];
+  // 1. system note between assistant tool calls and tool results
+  const beforeTools = normalizeMessages([
+    { role: "user", text: "Paris and Tokyo?" },
+    { role: "assistant", text: "", calls },
+    { role: "system", text: "Answer in French." },
+    { role: "tool", id: "call_b", text: "09:00" },
+    { role: "tool", id: "call_a", text: "sunny" },
+  ]);
+  assert.deepEqual(beforeTools.messages, [
+    { role: "user", text: "Paris and Tokyo?" },
+    { role: "assistant", text: "", calls },
+    { role: "tool", id: "call_a", text: "sunny" },
+    { role: "tool", id: "call_b", text: "09:00" },
+    { role: "user", text: "Answer in French.", aside: true },
+  ]);
+  // 2. system note between two tool results before a subsequent assistant/user turn
+  const betweenTools = normalizeMessages([
+    { role: "user", text: "Paris and Tokyo?" },
+    { role: "assistant", text: "", calls },
+    { role: "tool", id: "call_b", text: "09:00" },
+    { role: "system", text: "Keep it brief." },
+    { role: "system", text: "" },
+    { role: "tool", id: "call_a", text: "sunny" },
+    { role: "assistant", text: "Sunny and 09:00." },
+    { role: "user", text: "Thanks" },
+  ]);
+  assert.deepEqual(betweenTools.messages, [
+    { role: "user", text: "Paris and Tokyo?" },
+    { role: "assistant", text: "", calls },
+    { role: "tool", id: "call_a", text: "sunny" },
+    { role: "tool", id: "call_b", text: "09:00" },
+    { role: "user", text: "Keep it brief.", aside: true },
+    { role: "assistant", text: "Sunny and 09:00." },
+    { role: "user", text: "Thanks" },
+  ]);
+});
