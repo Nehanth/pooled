@@ -2,6 +2,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
+import net from "node:net";
 import { EventEmitter } from "node:events";
 import { createServer } from "../lib/http.js";
 
@@ -290,4 +291,37 @@ test("warnings carry no client control characters and stay bounded (a client can
   for (const l of t.logs) assert.doesNotMatch(l, /[\u0000-\u001f]/, JSON.stringify(l));
   assert.ok(t.logs.some((l) => l.includes("]0;pwned[2J_tool_result")));
   await t.close();
+});
+
+test("malformed percent-encoding on /v1/models and invalid request URLs return 400 without crashing", async () => {
+  const t = await start();
+  const rejections = [];
+  const onReject = (err) => rejections.push(err);
+  process.on("unhandledRejection", onReject);
+  try {
+    const badPct = await t.req("GET", "/v1/models/%E0%A4%A");
+    assert.equal(badPct.status, 400, badPct.body);
+    assert.match(JSON.parse(badPct.body).error.message, /invalid URL encoding/);
+
+    const badPctAnthropic = await t.req("GET", "/v1/models/%E0%A4%A", { headers: { "anthropic-version": "2023-06-01" } });
+    assert.equal(badPctAnthropic.status, 400, badPctAnthropic.body);
+    assert.equal(JSON.parse(badPctAnthropic.body).type, "error");
+
+    const raw = await new Promise((resolve) => {
+      let data = "";
+      const sock = net.connect(t.port, "127.0.0.1", () => {
+        sock.write(`GET http://[ HTTP/1.1\r\nHost: 127.0.0.1:${t.port}\r\nConnection: close\r\n\r\n`);
+      });
+      sock.setTimeout(1000, () => { sock.destroy(); resolve("TIMEOUT"); });
+      sock.on("data", (c) => { data += c.toString("utf8"); });
+      sock.on("end", () => resolve(data));
+      sock.on("error", (e) => resolve("ERROR " + e.message));
+    });
+    assert.match(raw, /^HTTP\/1\.1 400 Bad Request\r\n/);
+    assert.match(raw, /invalid request URL/);
+    assert.equal(rejections.length, 0);
+  } finally {
+    process.off("unhandledRejection", onReject);
+    await t.close();
+  }
 });
