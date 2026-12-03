@@ -273,6 +273,24 @@ test("/pooled allow all lets every waiting device in", async () => {
   assert.equal(await runPooledCommand("allow all", { getRoom: async () => r }), "Let in: phone, otter");
 });
 
+test("/pooled Allow (case-insensitive) calls allowJoin and rejects index 0", async () => {
+  const r = hostRoom(), calls = [];
+  const origAllow = r.node.allowJoin, origDeny = r.node.denyJoin;
+  r.node.allowJoin = async (id) => { calls.push(["allow", id]); return origAllow(id); };
+  r.node.denyJoin = (id) => { calls.push(["deny", id]); return origDeny(id); };
+  const get = async () => r;
+
+  assert.match(await runPooledCommand("allow 0", { getRoom: get }), /There are 2 devices waiting: \/pooled allow 1…2/);
+  assert.match(await runPooledCommand("DENY 0", { getRoom: get }), /There are 2 devices waiting: \/pooled deny 1…2/);
+  assert.deepEqual(calls, [], "index 0 must not allow or deny device 1");
+
+  assert.equal(await runPooledCommand("Allow 1", { getRoom: get }), "Let in: phone");
+  assert.deepEqual(calls, [["allow", "a"]], "capitalized Allow must call allowJoin, not denyJoin");
+
+  assert.equal(await runPooledCommand("ALLOW all", { getRoom: get }), "Let in: otter");
+  assert.deepEqual(calls, [["allow", "a"], ["allow", "b"]]);
+});
+
 // ---------------- the model cache ----------------
 test("pull lock: one writer per model; a dead holder's lock is taken over", async () => {
   const dir = tmp("lock");

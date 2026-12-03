@@ -63,9 +63,10 @@ export function statusText(r) {
 // args: what followed /pooled -> reply text
 export async function runPooledCommand(args, { getRoom = room } = {}) {
   const [sub = "", arg = ""] = String(args || "").trim().split(/\s+/);
+  const cmd = sub.toLowerCase();
   const r = await getRoom();
   if (!r) return "Pooled isn't running in this gateway: run `openclaw onboard` and pick Pooled, then restart the gateway.";
-  switch (sub.toLowerCase()) {
+  switch (cmd) {
     case "": case "status": return statusText(r);
     case "link": case "invite":
       return r.s.mode === "host" ? `${headLine(r.code, "invite link")}\n\n${r.link}\n\nEvery device holding layers computes what is asked here: share it only with people you trust.`
@@ -74,17 +75,18 @@ export async function runPooledCommand(args, { getRoom = room } = {}) {
       if (r.s.mode !== "host" || !r.node.gate) return "Only the room's host lets devices in: this gateway joined someone else's room.";
       const q = r.node.waitingJoins();
       if (!q.length) return "Nobody is waiting to join.";
-      if (arg && !/^\d+$/.test(arg) && !(sub === "allow" && /^all$/i.test(arg))) return `/pooled ${sub} takes a number from the waiting list${sub === "allow" ? " or all" : ""}: ${HELP}`;
-      const picks = sub === "allow" && /^all$/i.test(arg) ? q : [q[(+arg || 1) - 1]].filter(Boolean);
-      if (!picks.length) return `There ${q.length === 1 ? "is 1 device" : `are ${q.length} devices`} waiting: /pooled ${sub} 1${q.length > 1 ? `…${q.length}` : ""}`;
+      if (arg && !/^\d+$/.test(arg) && !(cmd === "allow" && /^all$/i.test(arg))) return `/pooled ${cmd} takes a number from the waiting list${cmd === "allow" ? " or all" : ""}: ${HELP}`;
+      const idx = arg ? +arg : 1;
+      const picks = cmd === "allow" && /^all$/i.test(arg) ? q : [q[idx - 1]].filter(Boolean);
+      if (!picks.length) return `There ${q.length === 1 ? "is 1 device" : `are ${q.length} devices`} waiting: /pooled ${cmd} 1${q.length > 1 ? `…${q.length}` : ""}`;
       const done = [];
       for (const x of picks) {
-        const res = sub === "allow" ? await r.node.allowJoin(x.id) : r.node.denyJoin(x.id);
+        const res = cmd === "allow" ? await r.node.allowJoin(x.id) : r.node.denyJoin(x.id);
         if (res) done.push(x.name);
       }
       r.persist?.();
       if (!done.length) return "That device stopped waiting.";
-      return `${sub === "allow" ? "Let in" : "Turned away"}: ${done.join(", ")}`;
+      return `${cmd === "allow" ? "Let in" : "Turned away"}: ${done.join(", ")}`;
     }
     case "pledge": {
       const gb = +arg;
