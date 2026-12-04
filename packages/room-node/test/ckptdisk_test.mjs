@@ -7,7 +7,8 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { CkptDisk, roomKey, localKey, prefixHash, canon, encodeHeader, decodeHeader, modelFileId, CkptDiskError } from "../ckptdisk.js";
+import { CkptDisk, DEFAULT_CAP_GB, roomKey, localKey, prefixHash, canon, encodeHeader, decodeHeader, modelFileId, CkptDiskError } from "../ckptdisk.js";
+import { localFileReader } from "../source.js";
 import { RoomNode } from "../roomnode.js";
 
 const tmpDir = () => fs.mkdtempSync(path.join(os.tmpdir(), "pkv-test-"));
@@ -342,4 +343,53 @@ test("host + worker: a worker that answers no slots (or never answers) means a p
   h2.sendTo = () => {};   // the worker never answers
   assert.equal((await h2.diskRestoreAll({ timeoutMs: 50 })).restored, 0);
   assert.equal(h2.ai.ckpt.size, 0);
+});
+
+test("decodeHeader: rejects negative pos and non-integer/negative/string sizes", () => {
+  for (const bad of [
+    { room: "r", local: LOCAL, h: "x", pos: -1, sizes: [4] },
+    { room: "r", local: LOCAL, h: "x", pos: 3, sizes: [-4, 4] },
+    { room: "r", local: LOCAL, h: "x", pos: 3, sizes: ["4"] },
+    { room: "r", local: LOCAL, h: "x", pos: 3, sizes: [1.5] },
+  ]) {
+    assert.throws(() => decodeHeader(encodeHeader(bad)), CkptDiskError);
+  }
+});
+
+test("get: >2 GiB part sizes do not wrap around 32-bit pad4 to match a tiny file", async () => {
+  const dir = tmpDir();
+  try {
+    const d = new CkptDisk({ dir });
+    const ids = range(5, 40), h = prefixHash(LOCAL.model, ids), where = { room: ROOM, local: LOCAL, h };
+    const f = d.file(where);
+    fs.writeFileSync(f, encodeHeader({ room: ROOM, local: LOCAL, h, pos: 40, sizes: [2 ** 31 + 4, 2 ** 31 - 4] }));
+    assert.equal(await d.get(where), null);
+    assert.equal(fs.existsSync(f), false, "corrupt >2 GiB header file is removed");
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("modelFileId: hashes local files smaller than 4 MiB with a strict localFileReader", async () => {
+  const dir = tmpDir();
+  const f = path.join(dir, "small.gguf");
+  fs.writeFileSync(f, Buffer.alloc(64 * 1024, 3));
+  const r = localFileReader(f, { lanes: 1 });
+  try {
+    const id1 = await modelFileId({ local: f, url: "u", readAt: (off, len) => r.readAt(off, len) });
+    assert.match(id1 ?? "", /^[0-9a-f]{32}$/);
+    const fd = fs.openSync(f, "r+"); fs.writeSync(fd, Buffer.from([7]), 0, 1, 1024); fs.closeSync(fd);
+    const id2 = await modelFileId({ local: f, url: "u", readAt: (off, len) => r.readAt(off, len) });
+    assert.notEqual(id2, id1);
+  } finally {
+    await r.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("fromEnv: non-finite POOLED_CKPT_GB falls back to DEFAULT_CAP_GB", () => {
+  for (const raw of ["Infinity", "-Infinity", "NaN", "-1", "0"]) {
+    const d = CkptDisk.fromEnv({ POOLED_CKPT_GB: raw });
+    assert.equal(d.cap, DEFAULT_CAP_GB * 2 ** 30, raw);
+  }
 });
