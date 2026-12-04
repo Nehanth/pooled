@@ -80,3 +80,72 @@ test("relay: iceSetup modes: off, forced, your own relay, none available", async
   await iceSetup({ env: { POOLED_TURN_API: "https://my.example/api/turn" }, fetchImpl: async (u) => { url = u; return { status: 204 }; } });
   assert.equal(url, "https://my.example/api/turn");
 });
+
+test("relay: iceSetup.stop aborts an in-flight refresh without mutating config or rescheduling", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let calls = 0, resolveSecond = null, secondSignal = null;
+  const fetchImpl = async (_url, opts) => {
+    calls++;
+    if (calls === 1) {
+      return { status: 200, json: async () => ({ ...CF, iceServers: [{ ...CF.iceServers[1], username: "u1" }] }) };
+    }
+    secondSignal = opts.signal;
+    return new Promise((resolve) => { resolveSecond = resolve; });
+  };
+  const ice = await iceSetup({ env: {}, fetchImpl });
+  assert.equal(ice.config.iceServers[1].username, "u1");
+
+  t.mock.timers.tick(refreshInMs(21600));
+  await new Promise((r) => setImmediate(r));
+  assert.equal(calls, 2, "refresh started");
+
+  ice.stop();
+  assert.equal(secondSignal.aborted, true, "in-flight refresh fetch is aborted on stop()");
+
+  // Even if the underlying fetch resolves late after abort, config stays untouched and no new timer runs.
+  resolveSecond({ status: 200, json: async () => ({ ...CF, iceServers: [{ ...CF.iceServers[1], username: "u2" }] }) });
+  await new Promise((r) => setImmediate(r));
+  assert.equal(ice.config.iceServers[1].username, "u1", "config not mutated after stop()");
+
+  t.mock.timers.tick(refreshInMs(21600));
+  t.mock.timers.tick(refreshInMs(300));
+  await new Promise((r) => setImmediate(r));
+  assert.equal(calls, 2, "no further refresh scheduled after stop()");
+});
+
+test("relay: fetchRelay bounds stalled json() / non-aborting fetch and honors external signal", { timeout: 1000 }, async () => {
+  const t0 = Date.now();
+  const hungJson = await fetchRelay({
+    fetchImpl: async () => ({ status: 200, json: () => new Promise(() => {}) }),
+    timeoutMs: 30,
+  });
+  assert.equal(hungJson, null, "stalled json() body times out cleanly");
+  assert.ok(Date.now() - t0 < 500);
+
+  const t1 = Date.now();
+  const ignoresAbort = await fetchRelay({
+    fetchImpl: () => new Promise(() => {}),
+    timeoutMs: 30,
+  });
+  assert.equal(ignoresAbort, null, "fetch ignoring AbortSignal still times out cleanly");
+  assert.ok(Date.now() - t1 < 500);
+
+  const ac = new AbortController();
+  let innerSignal = null;
+  const pending = fetchRelay({
+    fetchImpl: (_url, opts) => { innerSignal = opts.signal; return new Promise(() => {}); },
+    timeoutMs: 5000,
+    signal: ac.signal,
+  });
+  ac.abort();
+  assert.equal(await pending, null, "external abort resolves immediately to null");
+  assert.equal(innerSignal.aborted, true, "external abort propagates to inner fetch signal");
+});
+
+test("relay: refreshInMs sanitizes non-positive, non-finite, and overflow TTL values", () => {
+  assert.equal(refreshInMs(-100), 2700000);
+  assert.equal(refreshInMs(Number.POSITIVE_INFINITY), 2700000);
+  assert.equal(refreshInMs(Number.NaN), 2700000);
+  assert.equal(refreshInMs(10), 60000);
+  assert.equal(refreshInMs(1e9), 2147483647);
+});

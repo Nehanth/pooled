@@ -49,25 +49,46 @@ export function envServers(env = process.env) {
   return [s];
 }
 
+const MAX_REFRESH_MS = 2147483647; // max 32-bit signed int delay accepted by setTimeout
+
 // POST the relay endpoint -> { iceServers, ttl, provider } or null (not configured, refused, slow, junk).
 // Never throws: a missing relay must not stop a room from opening.
-export async function fetchRelay({ fetchImpl = globalThis.fetch, url = RELAY_API, timeoutMs = RELAY_FETCH_MS, client = "pooled-cli" } = {}) {
-  if (typeof fetchImpl !== "function") return null;
+export async function fetchRelay({ fetchImpl = globalThis.fetch, url = RELAY_API, timeoutMs = RELAY_FETCH_MS, client = "pooled-cli", signal } = {}) {
+  if (typeof fetchImpl !== "function" || signal?.aborted) return null;
   const ac = new AbortController();
-  const timer = setTimeout(() => ac.abort(), timeoutMs);
+  let timer = null, onAbort = null;
+  const cancel = new Promise((resolve) => {
+    const fail = () => { ac.abort(); resolve(null); };
+    timer = setTimeout(fail, timeoutMs);
+    timer.unref?.();
+    if (signal) {
+      onAbort = fail;
+      signal.addEventListener("abort", onAbort, { once: true });
+    }
+  });
+  const request = (async () => {
+    try {
+      const got = await fetchImpl(url, { method: "POST", headers: { [CLIENT_HEADER]: client }, signal: ac.signal });
+      if (!got || got.status !== 200) return null;
+      const j = await got.json();
+      const iceServers = cleanServers(j?.iceServers);
+      if (!iceServers.length) return null;
+      const ttl = Number.isFinite(+j.ttl) && +j.ttl > 0 ? +j.ttl : 3600;
+      return { iceServers, ttl, provider: typeof j.provider === "string" ? j.provider : "" };
+    } catch { return null; }
+  })();
   try {
-    const got = await fetchImpl(url, { method: "POST", headers: { [CLIENT_HEADER]: client }, signal: ac.signal });
-    if (!got || got.status !== 200) return null;
-    const j = await got.json();
-    const iceServers = cleanServers(j?.iceServers);
-    if (!iceServers.length) return null;
-    const ttl = Number.isFinite(+j.ttl) && +j.ttl > 0 ? +j.ttl : 3600;
-    return { iceServers, ttl, provider: typeof j.provider === "string" ? j.provider : "" };
-  } catch { return null; }
-  finally { clearTimeout(timer); }
+    return await Promise.race([request, cancel]);
+  } finally {
+    clearTimeout(timer);
+    if (signal && onAbort) signal.removeEventListener("abort", onAbort);
+  }
 }
 
-export const refreshInMs = (ttl) => Math.max(60000, Math.floor((+ttl || 3600) * 750));
+export const refreshInMs = (ttl) => {
+  const secs = Number.isFinite(+ttl) && +ttl > 0 ? +ttl : 3600;
+  return Math.min(MAX_REFRESH_MS, Math.max(60000, Math.floor(secs * 750)));
+};
 
 // -> { config, relay, stop() }. config is the RTCConfiguration to give PeerJS (it keeps the object and reads
 // it for every new link, so a refresh swaps the fetched entries in place); relay says where the relay came
@@ -75,7 +96,7 @@ export const refreshInMs = (ttl) => Math.max(60000, Math.floor((+ttl || 3600) * 
 export async function iceSetup({ env = process.env, fetchImpl = globalThis.fetch, client = "pooled-cli", log = () => {} } = {}) {
   const config = { iceServers: [STUN] };
   const mode = String(env.POOLED_RELAY ?? "");
-  let relay = null, timer = null;
+  let relay = null, timer = null, stopped = false, refreshAc = null;
   if (mode !== "0") {
     const mine = envServers(env);
     if (mine.length) { config.iceServers.push(...mine); relay = "env"; }
@@ -86,7 +107,13 @@ export async function iceSetup({ env = process.env, fetchImpl = globalThis.fetch
         config.iceServers.push(...got.iceServers);
         relay = got.provider || "relay";
         const refresh = async () => {
-          const fresh = await fetchRelay({ fetchImpl, url, client });
+          timer = null;
+          if (stopped) return;
+          const ac = new AbortController();
+          refreshAc = ac;
+          const fresh = await fetchRelay({ fetchImpl, url, client, signal: ac.signal });
+          if (refreshAc === ac) refreshAc = null;
+          if (stopped) return;
           if (fresh) config.iceServers.splice(1, config.iceServers.length - 1, ...fresh.iceServers);
           timer = setTimeout(refresh, refreshInMs(fresh?.ttl ?? 300));
           timer.unref?.();
@@ -100,5 +127,12 @@ export async function iceSetup({ env = process.env, fetchImpl = globalThis.fetch
     if (relay) config.iceTransportPolicy = "relay";
     else log("POOLED_RELAY=1 but no relay is available: links go direct");
   }
-  return { config, relay, stop: () => clearTimeout(timer) };
+  const stop = () => {
+    stopped = true;
+    clearTimeout(timer);
+    timer = null;
+    refreshAc?.abort();
+    refreshAc = null;
+  };
+  return { config, relay, stop };
 }
