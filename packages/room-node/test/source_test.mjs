@@ -184,3 +184,77 @@ test("openModel: a local GGUF smaller than the 12 MB header read (a test's synth
   await src.close();
   fs.rmSync(dir, { recursive: true });
 });
+
+test("openModel: cfg() and tokJson() reject non-OK HTTP responses instead of returning error JSON", async () => {
+  const fetch404 = async () => new Response(JSON.stringify({ error: "not found" }), { status: 404, headers: { "content-type": "application/json" } });
+  const src = openModel("qwen3-1.7b", { modelDir: null, fetch: fetch404 });
+  try {
+    await assert.rejects(src.cfg(), /404/);
+    await assert.rejects(src.tokJson(), /404/);
+  } finally {
+    await src.close();
+  }
+});
+
+test("rangePrefetcher: duplicate planned reads keep chunk until all reads finish, close() resets held, and len=0 returns empty", async () => {
+  const { body, st, get } = fakeFile(16384);
+  const pre = rangePrefetcher({ fetchRange: get, concurrency: 2, capBytes: 65536, maxChunk: 4096, gap: 0 });
+  pre.plan([{ off: 0, len: 1024 }, { off: 0, len: 1024 }, { off: 4096, len: 1024 }]);
+  const first = await pre.read(0, 1024);
+  assert.deepEqual(Buffer.from(first), body.subarray(0, 1024));
+  // Chunk [0, 1024) must still be available for the second planned read without returning null.
+  const second = await pre.read(0, 1024);
+  assert.ok(second, "second planned read of same range should hit prefetched chunk");
+  assert.deepEqual(Buffer.from(second), body.subarray(0, 1024));
+  assert.deepEqual(await pre.read(0, 0), new Uint8Array(0));
+  // Wait for chunk [4096, 5120) to finish prefetching, then close() must drop held back to 0.
+  await new Promise((r) => setTimeout(r, 30));
+  assert.ok(pre.held > 0);
+  pre.close();
+  assert.equal(pre.held, 0, "close() releases held bytes");
+  assert.equal(await pre.read(4096, 1024), null, "closed prefetcher serves no chunks");
+  assert.equal(st.calls.length, 2, "each chunk fetched only once");
+});
+
+test("fetchRange: zero-length range returns empty without HTTP fetch and inverted range rejects", async () => {
+  let called = 0;
+  const out = await fetchRange(async () => { called++; return new Response("", { status: 500 }); }, "u", 0, 0);
+  assert.deepEqual(out, new Uint8Array(0));
+  assert.equal(called, 0);
+  await assert.rejects(fetchRange(async () => { called++; return new Response("", { status: 206 }); }, "u", 10, 5, () => {}, { backoffMs: 1 }), /invalid range/i);
+  assert.equal(called, 0);
+});
+
+test("localFileReader: clamps lanes <= 0 and rejects cleanly if closed while open() is pending", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "lfr-edge-")), file = path.join(dir, "f.bin"), data = randomBytes(4096);
+  fs.writeFileSync(file, data);
+  const r0 = localFileReader(file, { lanes: 0 });
+  const origOpen = fs.promises.open;
+  try {
+    assert.deepEqual(Buffer.from(await r0.readAt(10, 20)), data.subarray(10, 30));
+    assert.equal(r0.handles, 1);
+    await r0.close();
+
+    // Close while open() is still pending: readAt must reject with "closed", not EBADF or a silent read.
+    let releaseOpen;
+    const openStarted = new Promise((res) => {
+      fs.promises.open = (...args) => {
+        res();
+        return new Promise((resolve, reject) => {
+          releaseOpen = () => origOpen(...args).then(resolve, reject);
+        });
+      };
+    });
+    const r1 = localFileReader(file, { lanes: 1 });
+    const pendingRead = r1.readAt(0, 16);
+    await openStarted;
+    const closing = r1.close();
+    releaseOpen();
+    await closing;
+    await assert.rejects(pendingRead, /closed/);
+  } finally {
+    fs.promises.open = origOpen;
+    await r0.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
