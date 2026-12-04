@@ -51,9 +51,12 @@ export function openModel(modelKey, { modelDir = process.env.POOLED_MODELS || nu
     return f;
   });
   const fileOf = (info) => files[info?.shard || 0] || files[0];
-  const sideFile = (url) => {   // config.json / tokenizer.json for the dense models: next to the local GGUF, else the URL
+  const sideFile = async (url) => {   // config.json / tokenizer.json for the dense models: next to the local GGUF, else the URL
     const f = local && path.join(path.dirname(local), url.split("/").pop());
-    return f && fs.existsSync(f) ? JSON.parse(fs.readFileSync(f, "utf8")) : fetchImpl(url).then((r) => r.json());
+    if (f && fs.existsSync(f)) return JSON.parse(fs.readFileSync(f, "utf8"));
+    const r = await fetchImpl(url);
+    if (!r.ok) throw new Error(`fetch ${r.status} for ${url}`);
+    return r.json();
   };
   // one file's index (and the tokenizer when asked): 12 MB first, doubling, as room/model-loader.js fetchGGUFHeader
   const headerOf = async (f, needTokenizer) => {
@@ -107,6 +110,7 @@ export function openModel(modelKey, { modelDir = process.env.POOLED_MODELS || nu
 // UV_THREADPOOL_SIZE file reads at a time, 4 by default), else shares the least busy one. A failed open (EMFILE, say)
 // fails every read waiting on that handle: each of them tries once more on another handle before giving up.
 export function localFileReader(file, { lanes = Math.max(4, parseInt(process.env.UV_THREADPOOL_SIZE, 10) || 0) } = {}) {
+  const maxLanes = Number.isFinite(lanes) && lanes >= 1 ? Math.floor(lanes) : 1;
   let hs = [], closed = false;
   return {
     get handles() { return hs.length; },
@@ -115,7 +119,7 @@ export function localFileReader(file, { lanes = Math.max(4, parseInt(process.env
       for (let retried = false; ; retried = true) {
         if (closed) throw new Error(`${file}: reader is closed`);
         let h = hs.find((x) => !x.busy);
-        if (!h && hs.length < lanes) hs.push(h = { fh: fs.promises.open(file, "r"), busy: 0 });
+        if (!h && hs.length < maxLanes) hs.push(h = { fh: fs.promises.open(file, "r"), busy: 0 });
         h ||= hs.reduce((a, b) => (b.busy < a.busy ? b : a));
         h.busy++;
         try {
@@ -124,6 +128,10 @@ export function localFileReader(file, { lanes = Math.max(4, parseInt(process.env
             hs = hs.filter((x) => x !== h);   // a failed open is not kept
             if (retried) throw e;
             continue;
+          }
+          if (closed) {
+            try { await fh.close(); } catch {}
+            throw new Error(`${file}: reader is closed`);
           }
           if (into && into.byteLength !== len) throw new Error(`${file}: read of ${len} bytes into ${into.byteLength}`);
           const out = into || new Uint8Array(len);
@@ -158,6 +166,10 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 // takes back what it counted). A few tries with backoff on network errors, 5xx, 408 and 429.
 export async function fetchRange(fetchImpl, url, start, end, onBytes = () => {}, { tries = 4, backoffMs = 500 } = {}) {
   const len = end - start;
+  if (!Number.isFinite(start) || !Number.isFinite(end) || start < 0 || len < 0) {
+    throw new Error(`invalid range [${start}, ${end}) for ${url}`);
+  }
+  if (len === 0) return new Uint8Array(0);
   for (let attempt = 0; ; attempt++) {
     let got = 0;
     try {
@@ -269,24 +281,32 @@ export function rangePrefetcher({ fetchRange: get, concurrency = 6, capBytes = 5
   return {
     // -> the bytes it will fetch
     plan(ranges) {
+      reads.clear();
+      next = 0;
       chunks = planChunks(ranges, { maxChunk, gap });
       order = chunks.map((_, i) => i).sort((a, b) => chunks[a].order - chunks[b].order || chunks[a].start - chunks[b].start);
       for (const c of chunks) c.refs = 0;
       for (const r of ranges) {
         if (!(r.len > 0)) continue;
         const k = `${r.off}:${r.len}`;
-        if (reads.has(k)) continue;
-        const idx = touching(r.off, r.off + r.len);
-        reads.set(k, idx);
-        for (const i of idx) chunks[i].refs++;
+        let entry = reads.get(k);
+        if (!entry) {
+          entry = { idx: touching(r.off, r.off + r.len), count: 0 };
+          reads.set(k, entry);
+        }
+        entry.count++;
+        for (const i of entry.idx) chunks[i].refs++;
       }
       pump();
       return chunks.reduce((a, c) => a + c.end - c.start, 0);
     },
     async read(off, len) {
+      if (len === 0) return new Uint8Array(0);
+      if (closed) return null;
       const end = off + len;
       const k = `${off}:${len}`;
-      const idx = reads.get(k) || touching(off, end);
+      const entry = reads.get(k);
+      const idx = entry ? entry.idx : touching(off, end);
       if (!idx.length || !covered(off, end, idx) || idx.some((i) => chunks[i].dropped || chunks[i].failed)) return null;
       const parts = await Promise.all(idx.map((i) => start(i)));
       let out;
@@ -298,11 +318,22 @@ export function rangePrefetcher({ fetchRange: get, concurrency = 6, capBytes = 5
           out.set(parts[j].subarray(a - c.start, b - c.start), a - off);
         });
       }
-      if (reads.has(k)) { reads.delete(k); for (const i of idx) if (--chunks[i].refs <= 0) drop(i); }
+      if (entry && reads.get(k) === entry) {
+        if (--entry.count <= 0) reads.delete(k);
+        for (const i of idx) if (--chunks[i].refs <= 0) drop(i);
+      }
       return out;
     },
     get held() { return held; },
     get inflight() { return inflight; },
-    close() { closed = true; for (const c of chunks) c.data = null; },
+    close() {
+      closed = true;
+      reads.clear();
+      for (const c of chunks) {
+        if (c.data) { held -= c.end - c.start; c.data = null; }
+        c.dropped = true;
+        c.p = null;
+      }
+    },
   };
 }
