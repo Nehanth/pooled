@@ -66,7 +66,8 @@ export async function modelFileId(src) {
   try {
     let size = null;
     if (src.local) size = (await fs.promises.stat(src.local)).size;
-    const head = await src.readAt(0, 4 * 2 ** 20);
+    const headLen = size != null ? Math.min(size, 4 * 2 ** 20) : 4 * 2 ** 20;
+    const head = await src.readAt(0, headLen);
     const h = crypto.createHash("sha256").update(String(src.url || "") + "\0" + size + "\0").update(head);
     if (size && size > 5 * 2 ** 20) h.update(await src.readAt(size - 2 ** 20, 2 ** 20));
     return h.digest("hex").slice(0, 32);
@@ -91,11 +92,22 @@ export function decodeHeader(buf) {
   let h;
   try { h = JSON.parse(buf.subarray(8, 8 + n).toString("utf8")); } catch { throw new CkptDiskError("header is not JSON"); }
   if (h?.f !== DISK_FORMAT) throw new CkptDiskError(`format ${h?.f}, this build reads ${DISK_FORMAT}`);
-  if (!Array.isArray(h.sizes) || !Number.isInteger(h.pos) || typeof h.h !== "string" || typeof h.room !== "string") throw new CkptDiskError("header incomplete");
+  if (!Array.isArray(h.sizes) || !h.sizes.every((s) => Number.isSafeInteger(s) && s >= 0)
+    || !Number.isSafeInteger(h.pos) || h.pos < 0 || typeof h.h !== "string" || typeof h.room !== "string") {
+    throw new CkptDiskError("header incomplete");
+  }
   return { header: h, off: Math.ceil((8 + n) / ALIGN) * ALIGN };
 }
-const pad4 = (n) => (n + 3) & ~3;
+const pad4 = (n) => Math.ceil(n / 4) * 4;
 const bodyBytes = (sizes) => sizes.reduce((s, n) => s + pad4(n), 0);
+async function readExact(fd, buf, pos = 0) {
+  let o = 0;
+  while (o < buf.length) {
+    const { bytesRead } = await fd.read(buf, o, buf.length - o, pos + o);
+    if (bytesRead <= 0) throw new CkptDiskError("short read");
+    o += bytesRead;
+  }
+}
 // why a header cannot be used for this lookup, or null
 export function mismatch(hd, { room, local, h }) {
   if (hd.room !== room) return "room";
@@ -117,7 +129,7 @@ export class CkptDisk {
   static fromEnv(env = process.env, opts = {}) {
     if (env.POOLED_CKPT_DISK === "0" || env.POOLED_CKPT_DISK === "false") return null;
     const gb = +(env.POOLED_CKPT_GB || DEFAULT_CAP_GB);
-    return new CkptDisk({ dir: defaultCkptDir(env), capBytes: (gb > 0 ? gb : DEFAULT_CAP_GB) * 2 ** 30, ...opts });
+    return new CkptDisk({ dir: defaultCkptDir(env), capBytes: (Number.isFinite(gb) && gb > 0 ? gb : DEFAULT_CAP_GB) * 2 ** 30, ...opts });
   }
   // one operation at a time, in call order
   _run(fn) { const p = this.q.then(fn); this.q = p.catch(() => {}); return p; }
@@ -136,10 +148,10 @@ export class CkptDisk {
     try {
       const st = await fd.stat();
       const first = Buffer.alloc(Math.min(st.size, 64 * 1024));
-      await fd.read(first, 0, first.length, 0);
+      await readExact(fd, first, 0);
       let n = first.length >= 8 && first.readUInt32BE(0) === MAGIC ? first.readUInt32BE(4) : 0;
       let buf = first;
-      if (8 + n > first.length && 8 + n <= st.size) { buf = Buffer.alloc(8 + n); await fd.read(buf, 0, buf.length, 0); }
+      if (8 + n > first.length && 8 + n <= st.size) { buf = Buffer.alloc(8 + n); await readExact(fd, buf, 0); }
       const { header, off } = decodeHeader(buf);
       if (mismatch(header, where) || st.size !== off + bodyBytes(header.sizes)) throw new CkptDiskError("mismatch");
       if (touch) { const now = new Date(); await fs.promises.utimes(file, now, now).catch(() => {}); }
@@ -179,7 +191,8 @@ export class CkptDisk {
         const u8 = p instanceof ArrayBuffer ? new Uint8Array(p) : new Uint8Array(p.buffer, p.byteOffset, p.byteLength);
         for (let o = 0; o < u8.length; o += 1 << 28) { const c = u8.subarray(o, Math.min(u8.length, o + (1 << 28))); await fd.write(c, 0, c.length, off + o); }
         off += u8.length;
-        if (pad4(u8.length) > u8.length) { await fd.write(zero, 0, pad4(u8.length) - u8.length, off); off = pad4(off); }
+        const pad = pad4(u8.length) - u8.length;
+        if (pad > 0) { await fd.write(zero, 0, pad, off); off += pad; }
       }
       await fd.sync();
       await fd.close(); fd = null;
