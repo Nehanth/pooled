@@ -32,20 +32,31 @@ export async function initStateDir() {
   return stateDir();
 }
 
+let tmpSeq = 0;
+const isPlainObject = (v) => v !== null && typeof v === "object" && !Array.isArray(v);
+
 export function readJson(file) {
-  try { const v = JSON.parse(fs.readFileSync(file, "utf8")); return v && typeof v === "object" ? v : null; } catch { return null; }
+  try { const v = JSON.parse(fs.readFileSync(file, "utf8")); return isPlainObject(v) ? v : null; } catch { return null; }
 }
 // written whole (temp file + rename) with mode 0600
 export function writeJson(file, v, mode = 0o600) {
   fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
-  const tmp = `${file}.${process.pid}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify(v, null, 1) + "\n", { mode });
-  try { fs.chmodSync(tmp, mode); } catch {}
-  fs.renameSync(tmp, file);
+  const tmp = `${file}.${process.pid}.${++tmpSeq}.tmp`;
+  try {
+    fs.writeFileSync(tmp, JSON.stringify(v, null, 1) + "\n", { mode });
+    try { fs.chmodSync(tmp, mode); } catch {}
+    fs.renameSync(tmp, file);
+  } catch (err) {
+    try { fs.unlinkSync(tmp); } catch {}
+    throw err;
+  }
 }
 
-export const loadRoomState = () => { const v = readJson(roomFile()) || {}; return { host: v.host || null, join: v.join && typeof v.join === "object" ? v.join : {} }; };
-export function saveRoomState(st) { writeJson(roomFile(), { host: st.host || null, join: st.join || {} }); }
+export const loadRoomState = () => {
+  const v = readJson(roomFile()) || {};
+  return { host: isPlainObject(v.host) ? v.host : null, join: isPlainObject(v.join) ? v.join : {} };
+};
+export function saveRoomState(st) { writeJson(roomFile(), { host: isPlainObject(st?.host) ? st.host : null, join: isPlainObject(st?.join) ? st.join : {} }); }
 
 // the saved gate of the room this machine hosts under `code` (another code: none)
 export function savedGate(code) { const h = loadRoomState().host; return h && h.code === code && h.gate ? h.gate : null; }
@@ -58,18 +69,24 @@ export function saveHostGate(code, gate) {
   saveRoomState(st);
   return true;
 }
-export const joinState = (code) => loadRoomState().join[code] || {};
+export const joinState = (code) => {
+  const j = loadRoomState().join;
+  return Object.hasOwn(j, code) && isPlainObject(j[code]) ? j[code] : {};
+};
 // merge fields into what is kept for a joined room (null / undefined fields are left as they were)
 export function saveJoinState(code, fields) {
+  if (!isPlainObject(fields)) return false;
   const st = loadRoomState();
-  const cur = st.join[code] || {};
+  const hadValid = Object.hasOwn(st.join, code) && isPlainObject(st.join[code]);
+  const cur = hadValid ? st.join[code] : {};
   const next = { ...cur };
   for (const [k, v] of Object.entries(fields)) if (v != null && v !== "") next[k] = v;
-  if (JSON.stringify(next) === JSON.stringify(cur)) return false;
+  if (hadValid && JSON.stringify(next) === JSON.stringify(cur)) return false;
+  if (!hadValid && Object.keys(next).length === 0) return false;
   next.at = new Date().toISOString();
   st.join[code] = next;
   // keep the few most recent rooms
-  const keys = Object.keys(st.join).sort((a, b) => String(st.join[b].at || "").localeCompare(String(st.join[a].at || "")));
+  const keys = Object.keys(st.join).sort((a, b) => String(st.join[b]?.at || "").localeCompare(String(st.join[a]?.at || "")));
   for (const k of keys.slice(8)) delete st.join[k];
   saveRoomState(st);
   return true;
