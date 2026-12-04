@@ -153,12 +153,27 @@ export function createPooledStream({ getPluginConfig, log = () => {}, sdk }) {
         });
         enc.close();
         log(`done in room ${r.code}: ${answer.reason}, ${promptTokens} prompt tokens (${answer.reused} reused), ${answer.usage.out} out, calls ${answer.calls.map((c) => c.name).join(",") || "none"}; ${stats}`);
-        // the complete calls are the truth (docs/protocol.md): fix up any call whose fragments differ
-        answer.calls.forEach((c, i) => {
-          const have = enc.calls.get(i);
+        // the complete calls are the truth (docs/protocol.md): fix up any call whose fragments differ,
+        // drop incomplete / replaced streamed calls from the final message, and emit any unstreamed calls
+        const byId = new Map([...enc.calls.values()].map((h) => [h.tc.id, h]));
+        const finalIds = new Set(answer.calls.map((c) => c.id));
+        const unstreamed = [];
+        for (const c of answer.calls) {
           let args = {}; try { args = JSON.parse(c.args || "{}"); } catch {}
-          if (have) { have.tc.arguments = args; if (!have.ended) stream.push({ type: "toolcall_end", contentIndex: have.idx, toolCall: have.tc, partial: message }); }
-        });
+          const have = byId.get(c.id);
+          if (have) {
+            have.tc.arguments = args;
+            if (!have.ended) { have.ended = true; stream.push({ type: "toolcall_end", contentIndex: have.idx, toolCall: have.tc, partial: message }); }
+          } else unstreamed.push({ c, args });
+        }
+        if (enc.calls.size) message.content = message.content.filter((b) => b.type !== "toolCall" || finalIds.has(b.id));
+        for (const { c, args } of unstreamed) {
+          const idx = message.content.length, tc = { type: "toolCall", id: c.id, name: c.name, arguments: args };
+          message.content.push(tc);
+          stream.push({ type: "toolcall_start", contentIndex: idx, partial: message });
+          if (c.args) stream.push({ type: "toolcall_delta", contentIndex: idx, delta: c.args, partial: message });
+          stream.push({ type: "toolcall_end", contentIndex: idx, toolCall: tc, partial: message });
+        }
         const u = answer.usage;
         message.usage.input = Math.max(0, u.in - answer.reused); message.usage.output = u.out;   // input without the cached prefix (cacheRead)
         message.usage.cacheRead = answer.reused;
