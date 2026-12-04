@@ -238,3 +238,97 @@ test("ctxForDevices: the smallest binding limit in the room holds the context; n
   assert.equal(RoomNode.ctxForDevices(wide, 131072, "f16", [big, phone]), 131072);
   assert.equal(RoomNode.ctxForDevices(wide, 131072, "q8", [big, undefined]), 131072);
 });
+
+test("CkptIndex: nextKey skips live slot keys on 16-bit wrap instead of clobbering pinned checkpoints", () => {
+  const ix = new CkptIndex({ answers: 1, pins: 2 });
+  const save = (ids, pin = false) => {
+    const p = ix.plan(ids, { pin });
+    if (p.skip) return p;
+    for (const k of p.drop) ix.remove(k);
+    ix.commit(p.key, ids, pin);
+    return p;
+  };
+  const P = range(100, 40);
+  const p1 = save(P, true); // slot 1 (long-lived pin)
+  const a1 = save([...P, 1, 2], false); // slot 2
+  assert.equal(p1.key, 1);
+  assert.equal(a1.key, 2);
+
+  // Wrap counter back to 65534: next allocation must skip live slot 1 (and pending-drop slot 2).
+  ix.n = 65534;
+  const a2 = save([...P, 3, 4], false);
+  assert.notEqual(a2.key, p1.key, "must not overwrite live pinned slot 1");
+  assert.notEqual(a2.key, a1.key, "must not reuse slot currently being dropped");
+  assert.equal(a2.key, 3);
+  assert.equal(ix.find(p1.key)?.pin, true, "pinned slot 1 survives wrap-around");
+  assert.equal(ix.best([...P, 99]).key, p1.key);
+});
+
+test("CkptIndex: zero pins or zero answers cap skips saving instead of exceeding reserve", () => {
+  // Matches Flash 1-slot rooms where roomnode.js sets { answers: 1, pins: 0 }.
+  const noPins = new CkptIndex({ answers: 1, pins: 0 });
+  const P = range(100, 40);
+  assert.deepEqual(noPins.plan(P, { pin: true }), { skip: true, key: null });
+
+  const a = noPins.plan(P, { pin: false });
+  assert.equal(a.skip, undefined);
+  noPins.commit(a.key, P, false);
+  // Attempting to promote an existing answer checkpoint to a pin when pins === 0 must not drop it.
+  assert.deepEqual(noPins.plan(P, { pin: true }), { skip: true, key: null });
+  assert.ok(noPins.find(a.key) && !noPins.find(a.key).pin);
+
+  // Host integration: ckptSave(true) returns null and saves no engine slot when pins === 0.
+  const host = soloHost({ answers: 1, pins: 0 });
+  host.ai.engine.hist = P.slice();
+  host.ai.engine.pos = P.length;
+  host.ai.fed = P.slice();
+  host.ai.pos = P.length;
+  assert.equal(host.ckptSave(true), null);
+  assert.equal(host.ai.engine.slots.size, 0);
+
+  // Symmetric case: answers === 0 skips answer saves while still allowing pinned saves.
+  const noAnswers = new CkptIndex({ answers: 0, pins: 2 });
+  assert.deepEqual(noAnswers.plan([...P, 1], { pin: false }), { skip: true, key: null });
+  const p = noAnswers.plan(P, { pin: true });
+  assert.equal(p.skip, undefined);
+  noAnswers.commit(p.key, P, true);
+  assert.equal(noAnswers.size, 1);
+});
+
+test("CkptIndex: best() does not refresh LRU timestamp when candidate does not beat reused", () => {
+  const ix = new CkptIndex({ answers: 2, pins: 2 });
+  const save = (ids, pin = false) => {
+    const p = ix.plan(ids, { pin });
+    if (p.skip) return p;
+    for (const k of p.drop) ix.remove(k);
+    ix.commit(p.key, ids, pin);
+    return p;
+  };
+  const P1 = range(100, 20), P2 = range(200, 20), P3 = range(300, 20);
+  const k1 = save(P1, true).key;
+  const k2 = save(P2, true).key;
+  const t1Before = ix.find(k1).t;
+  const t2Before = ix.find(k2).t;
+  assert.ok(t1Before < t2Before);
+
+  // Cache already holds >= 20 tokens, so P1 is NOT used (miss) and must stay older than P2.
+  assert.equal(ix.best([...P1, 99], 20), null);
+  assert.equal(ix.find(k1).t, t1Before);
+  assert.equal(ix.hits.miss, 1);
+
+  const p3 = save(P3, true);
+  assert.deepEqual(p3.drop, [k1], "oldest unused pin P1 is evicted, not newer pin P2");
+});
+
+test("CkptIndex: clear() resets GreedyDual clock L", () => {
+  const ix = new CkptIndex({ answers: 1, pins: 1 });
+  const p1 = ix.plan(range(10, 30));
+  ix.commit(p1.key, range(10, 30), false);
+  const p2 = ix.plan(range(50, 30));
+  for (const k of p2.drop) ix.remove(k);
+  ix.commit(p2.key, range(50, 30), false);
+  assert.ok(ix.L > 0);
+  ix.clear();
+  assert.equal(ix.L, 0);
+  assert.equal(ix.size, 0);
+});

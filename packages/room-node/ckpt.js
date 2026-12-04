@@ -98,7 +98,14 @@ export class CkptIndex {
   get size() { return this.ix.items.length; }
   find(key) { return this.ix.items.find((x) => x.key === key) || null; }
   same(ids) { return this.ix.items.find((x) => x.ids.length === ids.length && isPrefix(x.ids, ids)) || null; }
-  nextKey() { return (this.n = this.n % 65534 + 1); }
+  nextKey() {
+    const used = new Set(this.ix.items.map((x) => x.key));
+    for (let i = 0; i < 65534; i++) {
+      this.n = (this.n % 65534) + 1;
+      if (!used.has(this.n)) return this.n;
+    }
+    throw new Error("no free checkpoint slot keys");
+  }
   remove(key) { this.ix.remove(key); }
   // tokens to prefill again if this state were gone: past the longest pinned prefix of it
   cost(ids) {
@@ -107,21 +114,24 @@ export class CkptIndex {
     return Math.max(1, ids.length - base);
   }
   touch(x) { x.t = ++this.ix.clock; if (!x.pin) x.h = this.L + this.cost(x.ids); }
-  clear() { const keys = this.ix.items.map((x) => x.key); this.ix.items = []; return keys; }
+  clear() { const keys = this.ix.items.map((x) => x.key); this.ix.items = []; this.L = 0; return keys; }
   // Plan a save of the state holding `ids`.
-  // -> { skip: true } (an equal checkpoint is kept instead, and touched) or
+  // -> { skip: true, key } (an equal checkpoint is kept instead, and touched, or cap is 0) or
   //    { key, drop: [keys to evict first] }; commit(key, ids, pin, extra) records it after the save
   plan(ids, { pin = false } = {}) {
     const same = this.same(ids);
     if (same && (same.pin || !pin)) { this.touch(same); return { skip: true, key: same.key }; }
+    const rawCap = Number(pin ? this.pins : this.answers);
+    const cap = Number.isFinite(rawCap) ? Math.max(0, Math.floor(rawCap)) : 0;
+    if (cap === 0) return { skip: true, key: null };
     const drop = [];
     if (same) drop.push(same.key);   // an answer checkpoint with exactly these tokens becomes the pinned one
     // pins by last use; answers by GreedyDual value (the lowest goes, the clock moves up to it)
     const kind = this.ix.items.filter((x) => !!x.pin === !!pin && x.key !== same?.key)
       .sort(pin ? (a, b) => a.t - b.t : (a, b) => (a.h - b.h) || (a.t - b.t));
-    const cap = Math.max(1, pin ? this.pins : this.answers);
+    const key = this.nextKey();
     for (const x of kind.slice(0, Math.max(0, kind.length - (cap - 1)))) { drop.push(x.key); if (!pin) this.L = Math.max(this.L, x.h); }
-    return { key: this.nextKey(), drop };
+    return { key, drop };
   }
   commit(key, ids, pin = false, extra = {}) {
     this.ix.add(ids, key, { pin });
@@ -130,8 +140,12 @@ export class CkptIndex {
   }
   // the longest checkpoint that is a strict prefix of ids and longer than `reused`, touched -> item or null
   best(ids, reused = 0) {
-    const b = this.ix.best(ids);
-    const x = b && b.n > reused ? this.find(b.key) : null;
+    let x = null;
+    for (const item of this.ix.items) {
+      const n = item.ids.length;
+      if (n <= reused || n >= ids.length || (x && n <= x.ids.length)) continue;
+      if (isPrefix(item.ids, ids)) x = item;
+    }
     if (x) { this.touch(x); this.hits[x.pin ? "pin" : x.turn ? "turn" : "answer"]++; } else this.hits.miss++;
     return x;
   }
