@@ -101,3 +101,53 @@ test("fastLoad: a streamed model (no readInto) or a pool without threads loads a
   assert.equal(fastLoad({ src: { readInto: null }, G: {}, plan: [], pool: convertPool({ threads: 4 }) }), null);
   assert.equal(fastLoad({ src: { readInto: () => {} }, G: {}, plan: [], pool }), null);
 });
+
+test("fastLoad: returns shared input buffers when readInto fails or fallback convert throws", { timeout: 5000 }, async () => {
+  const { tensors, src } = toyFile();
+  const big = tensors.filter((t) => t.ggmlType === GGML_Q4_0);
+  assert.equal(big.length, 2);
+
+  // Case 1: readInto rejects on tensor 0 -> shared buffer must be returned and reused by tensor 1.
+  let failFirst = true;
+  const seenBuffers = new Set();
+  const flakySrc = {
+    readInto: async (shard, o, len, into) => {
+      seenBuffers.add(into.buffer);
+      if (failFirst && o === big[0].byteOffset) {
+        failFirst = false;
+        throw new Error("simulated EIO");
+      }
+      return src.readInto(shard, o, len, into);
+    },
+    bytesOf: src.bytesOf,
+  };
+  const noopPool = { threads: 2, repackShared: async () => null };
+  const fl1 = fastLoad({ src: flakySrc, G: { convert: convertEntry }, plan: big, pool: noopPool, minShared: 1000, aheadBytes: 1 });
+  await assert.rejects(() => fl1.bytesOf(as2d(big[0])), /simulated EIO/);
+  const b1 = await fl1.bytesOf(as2d(big[1]));
+  const e1 = await fl1.convert(as2d(big[1]), b1);
+  same(e1, convertEntry(as2d(big[1]), await src.bytesOf(big[1])));
+  assert.equal(seenBuffers.size, 1, "tensor 1 must reuse tensor 0's shared buffer after readInto failure");
+  fl1.close();
+
+  // Case 2: inline fallback throws on tensor 0 -> shared input buffer must still be returned for tensor 1.
+  let throwOnce = true;
+  const throwingG = {
+    convert: async (info, bytes) => {
+      if (throwOnce) {
+        throwOnce = false;
+        throw new Error("simulated fallback error");
+      }
+      return convertEntry(info, bytes);
+    },
+  };
+  const fl2 = fastLoad({ src, G: throwingG, plan: big, pool: noopPool, minShared: 1000, aheadBytes: 1 });
+  const b0 = await fl2.bytesOf(as2d(big[0]));
+  await assert.rejects(() => fl2.convert(as2d(big[0]), b0), /simulated fallback error/);
+  const bytesBeforeT1b = fl2.stats.newBytes;
+  const b1b = await fl2.bytesOf(as2d(big[1]));
+  const e1b = await fl2.convert(as2d(big[1]), b1b);
+  same(e1b, convertEntry(as2d(big[1]), await src.bytesOf(big[1])));
+  assert.equal(fl2.stats.newBytes, bytesBeforeT1b, "tensor 1 must reuse tensor 0's shared buffers after fallback throw");
+  fl2.close();
+});
