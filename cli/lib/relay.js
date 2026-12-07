@@ -60,7 +60,6 @@ export async function fetchRelay({ fetchImpl = globalThis.fetch, url = RELAY_API
   const cancel = new Promise((resolve) => {
     const fail = () => { ac.abort(); resolve(null); };
     timer = setTimeout(fail, timeoutMs);
-    timer.unref?.();
     if (signal) {
       onAbort = fail;
       signal.addEventListener("abort", onAbort, { once: true });
