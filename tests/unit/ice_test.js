@@ -121,12 +121,20 @@ Deno.test("ice: fetchRelay: 200 with servers, else null, and it never throws or 
   const t0 = Date.now();
   eq(await fetchRelay(() => new Promise(() => {}), "/api/turn", 150), null, "a hung endpoint");
   ok(Date.now() - t0 < 1000, "timed out fast");
+  let aborted = false;
+  const t1 = Date.now();
+  eq(await fetchRelay(async (_u, init) => { init.signal?.addEventListener("abort", () => { aborted = true; }); return { status: 200, json: () => new Promise(() => {}) }; }, "/api/turn", 100), null, "a hung json body");
+  ok(Date.now() - t1 < 1000 && aborted, "hung body timed out and aborted");
   eq((await fetchRelay(res(200, { ...body, ttl: "x" }))).ttl, 3600, "a missing ttl gets a default");
 });
 function ok(c, m) { if (!c) throw new Error(m || "assertion failed"); }
 
 Deno.test("ice: credentials refresh at 3/4 of their life; the swap replaces only the default relay", () => {
   eq(refreshInMs(21600), 16200000); eq(refreshInMs(10), 60000); eq(refreshInMs(undefined), 2700000);
+  eq(refreshInMs(1e9), 2147483647, "huge ttl is clamped to 32-bit setTimeout max");
+  eq(refreshInMs(Infinity), 2700000, "non-finite ttl uses default");
+  eq(refreshInMs(-10), 2700000, "non-positive ttl uses default");
+  eq(refreshInMs(0), 2700000, "zero ttl uses default");
   const mine = { urls: ["turn:mine:1"], username: "a", credential: "b" };
   const cfg = iceConfig(null, [mine, ...markAuto([{ urls: ["turn:old:1"], username: "o", credential: "o" }])]);
   const same = cfg.iceServers;
@@ -176,6 +184,10 @@ Deno.test("ice: probeUdp with a fake RTCPeerConnection", async () => {
   eq(await probeUdp(class { constructor() { throw new Error("no"); } }), null);
   const silent = class { createDataChannel() {} async createOffer() { return {}; } async setLocalDescription() {} close() {} };
   eq(await probeUdp(silent, STUN, 50), { udpOut: false, host: false }, "no candidates by the deadline");
+  let closedOnThrow = false;
+  const throwOffer = class { createDataChannel() {} async createOffer() { throw new Error("offer boom"); } async setLocalDescription() {} close() { closedOnThrow = true; } };
+  eq(await probeUdp(throwOffer, STUN, 60000), null, "createOffer rejection returns null without leaking its timer");
+  ok(closedOnThrow, "pc closed on createOffer rejection");
 });
 
 import { roomFns } from "./room_src.js";
