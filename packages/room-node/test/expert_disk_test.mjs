@@ -296,3 +296,57 @@ test("defaultDiskThreads: POOLED_DISK_THREADS, else up to 16", () => {
   assert.ok(d >= 1 && d <= 16);
   assert.equal(defaultDiskThreads({ POOLED_DISK_THREADS: "nope" }), d);
 });
+
+test("sharedReads: a synchronous throw in make() cleans up the key for subsequent callers", async () => {
+  const shared = sharedReads();
+  await assert.rejects(
+    async () => shared("sync-err", () => { throw new Error("sync boom"); }, (v) => v),
+    /sync boom/,
+  );
+  const v = await within(shared("sync-err", () => Promise.resolve(42), (x) => x), 500, "read after sync throw");
+  assert.equal(v, 42);
+});
+
+test("expertDiskReader: concurrent close() callers wait for shutdown and exiting workers do not stall close()", async () => {
+  const realWorker = new URL("../expert_disk_worker.js", import.meta.url).href;
+  const slowClose = path.join(dir, "slow_close_worker.mjs");
+  fs.writeFileSync(slowClose, `import { parentPort } from "node:worker_threads";
+parentPort.on("message", (m) => {
+  if (m.close) { setTimeout(() => parentPort.postMessage({ id: m.id, closed: true }), 120); return; }
+  const buf = new ArrayBuffer(m.len);
+  parentPort.postMessage({ id: m.id, buf, readMs: 0, convMs: 0 }, [buf]);
+});
+`);
+  const d1 = expertDiskReader({ paths, threads: 1, workerURL: pathToFileURL(slowClose) });
+  await d1.readAt(0, 0, 16);
+  const t0 = performance.now();
+  const c1 = d1.close(), c2 = d1.close();
+  await within(c2, 2000, "second concurrent close()");
+  const elapsed2 = performance.now() - t0;
+  await within(c1, 2000, "first close()");
+  assert.ok(elapsed2 >= 80, `second close() resolved before shutdown finished (${elapsed2.toFixed(1)} ms)`);
+
+  const exitClose = path.join(dir, "exit_close_worker.mjs");
+  fs.writeFileSync(exitClose, `import { parentPort } from "node:worker_threads";
+parentPort.on("message", (m) => { if (m.close) process.exit(0); });
+await import(${JSON.stringify(realWorker)});
+`);
+  const d2 = expertDiskReader({ paths, threads: 1, workerURL: pathToFileURL(exitClose) });
+  await d2.readAt(0, 0, 16);
+  const t1 = performance.now();
+  await within(d2.close(), 1000, "close() when worker exits without replying closed");
+  assert.ok(performance.now() - t1 < 1000);
+});
+
+test("expertDiskReader: a synchronous postMessage error cleans up worker busy state without deadlocking the pool", async () => {
+  const disk = expertDiskReader({ paths, threads: 1, perWorker: 1 });
+  try {
+    const first = await disk.readAt(0, 0, 16);
+    assert.equal(first.byteLength, 16);
+    await assert.rejects(disk.readAt(0, () => {}, 16), /could not be cloned|DataCloneError/i);
+    const afterBad = await within(disk.readAt(0, 0, 16), 1000, "valid read after postMessage failure");
+    assert.deepEqual(Buffer.from(afterBad), Buffer.from(first));
+  } finally {
+    await disk.close();
+  }
+});
