@@ -266,23 +266,34 @@ export function normalizeMessages(messages, { system = "", log = () => {} } = {}
   let sys = system, pending = [];
   let i = 0;
   for (; i < messages.length && messages[i].role === "system"; i++) sys = sys ? sys + "\n\n" + messages[i].text : messages[i].text;
-  const userSide = (m) => m && (m.role === "user" || m.role === "tool");
+  const flushPending = () => {
+    if (!pending.length) return;
+    const text = pending.join("\n\n");
+    pending = [];
+    const prev = out[out.length - 1];
+    if (prev?.role === "user") prev.text = prev.text ? prev.text + "\n\n" + text : text;
+    else if (prev?.role === "tool") out.push({ role: "user", text, aside: true });
+    else out.push({ role: "user", text });
+  };
   for (; i < messages.length; i++) {
     const m = messages[i];
     if (m.role === "system") {
+      if (!m.text) continue;
       const prev = out[out.length - 1];
-      if (userSide(prev)) {
-        if (prev.role === "user") prev.text = prev.text ? prev.text + "\n\n" + m.text : m.text;
-        else out.push({ role: "user", text: m.text, aside: true });
-      } else pending.push(m.text);
+      if (prev?.role === "user") prev.text = prev.text ? prev.text + "\n\n" + m.text : m.text;
+      else pending.push(m.text);
       continue;
     }
     let cur = { ...m };
     if (cur.calls) cur.calls = cur.calls.slice();
-    if (pending.length && (cur.role === "user" || cur.role === "tool")) {
-      if (cur.role === "user") cur.text = pending.join("\n\n") + (cur.text ? "\n\n" + cur.text : "");
-      else { out.push({ role: "user", text: pending.join("\n\n"), aside: true }); }
-      pending = [];
+    if (pending.length) {
+      if (out[out.length - 1]?.role === "tool" && cur.role !== "tool") flushPending();
+      else if (cur.role === "user") {
+        cur.text = pending.join("\n\n") + (cur.text ? "\n\n" + cur.text : "");
+        pending = [];
+      }
+      // cur.role === "tool": keep pending buffered so tool results stay contiguous right after
+      // the assistant's tool calls (and reorder cleanly by call id) before any aside note.
     }
     const prev = out[out.length - 1];
     if (prev && cur.role === "user" && prev.role === "user" && !!prev.aside === !!cur.aside) { prev.text = prev.text ? prev.text + "\n\n" + cur.text : cur.text; continue; }
@@ -294,7 +305,7 @@ export function normalizeMessages(messages, { system = "", log = () => {} } = {}
     }
     out.push(cur);
   }
-  if (pending.length) out.push({ role: "user", text: pending.join("\n\n") });
+  flushPending();
   // tool results in call order
   for (let j = 0; j < out.length; j++) {
     if (out[j].role !== "tool") continue;
