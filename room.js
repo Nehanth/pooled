@@ -19,6 +19,7 @@ function loadEngine() {
 import { GGML_EMBED, GGML_OUTPUT,
   ggmlLayerNames, qwen35ShardBytes, qwen35MtpBytes, qwen4expConfig, qwen4expShardBytes }
   from "./engine/gguf.js";
+import { coopTuneOptions } from "./engine/coop-tune-options.js";
 import { roomQwen35Options, roomEngineFlags, applyRoomFlags } from "./engine/preset.js";   // no imports of its own; the engine itself loads late (loadEngine)
 import { WIRE_F16, f32ToB64, packF16, unpackF16, asU16, asF32, b64ToF32, wireStats } from "./room/wire.js";
 import { esc, md, mdChat } from "./room/markdown.js";
@@ -3676,7 +3677,14 @@ async function aiLoadShardIn(modelKey, range, hasEmbed, hasHead, ctx = maxSeqFor
   try { tdev.destroy(); } catch {}
   ai.device.lost.then((l) => crumb("GPU device lost: " + l.reason + " " + l.message));
   aiStatus("Checking the graphics chip\u2026");
-  ai.tune = await autotuneCoop(ai.device).catch(() => ({ wg: 256, rows: 4 }));
+  // Only the dense and Qwen3.5 engines consume the cooperative quantized GEMV pick.
+  const usesCoop = M.kind === "gguf" || M.kind === "qwen35";
+  if (usesCoop && !(ai.G && ai.GModel === modelKey)) {
+    ai.G = await fetchModelHeader(M, M.kind === "qwen35" && (hasEmbed || hasHead));
+    ai.GModel = modelKey;
+  }
+  const tuneOptions = usesCoop ? coopTuneOptions(ai.G) : null;
+  ai.tune = tuneOptions ? await autotuneCoop(ai.device, tuneOptions) : { wg: 256, rows: 4 };
   crumb(`autotune: WG=${ai.tune.wg} ROWS=${ai.tune.rows}`);
   const isPhone = myMeta?.phone;
   ai.myPct = 0; ai.gpuPct = 0;

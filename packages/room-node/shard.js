@@ -15,6 +15,7 @@ import { ngramConfig, NgramTable, fileReadAt, httpReadAt } from "../../engine/ng
 import { FlashRoomEngine, flashBatchCols, flashBatchScratch, qwen4expBatchBytes } from "../../room/flash.js";
 import { hostMemory, qsaAlways, flashBatchMode, flashRegionForced, flashLayered, flashSharedRegion } from "./env.js";
 import { roomQwen35Options, applyRoomFlags } from "../../engine/preset.js";
+import { coopTuneOptions } from "../../engine/coop-tune-options.js";
 import { maxSeqFor, kvModeFor, flashRoomMem, ckptSlotsAt, flashLoadOpts } from "../../room/models.js";
 import { QSA_RAW_RING } from "../../engine/qwen4exp_mem.js";
 import { convertPool } from "./convert.js";
@@ -158,7 +159,8 @@ export async function loadShard({ modelKey, range, hasEmbed, hasHead, ctx = maxS
       if (!mt.ok) throw new Error("GPU kernel FAILED on this device: " + mt.firstFail);
       try { tdev.destroy(); } catch {}
     }
-    out.tune = await autotuneCoop(device).catch(() => ({ wg: 256, rows: 4 }));
+    const tuneOptions = kind === "qwen4exp" ? null : coopTuneOptions(G0);
+    out.tune = tuneOptions ? await autotuneCoop(device, tuneOptions) : { wg: 256, rows: 4 };
     log(`autotune WG=${out.tune.wg} ROWS=${out.tune.rows}`);
     const upload = (e, name) => gpuUploadEntry(device, e, name === GGML_EMBED);   // straight to the GPU
     if (kind === "qwen4exp") {
