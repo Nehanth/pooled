@@ -187,6 +187,61 @@ test("stream: a call the request did not allow, or broken arguments, end the ans
   assert.equal(b.msg.stopReason, "error"); assert.match(b.msg.errorMessage, /not a JSON object/);
 });
 
+test("stream: unstreamed final calls in ai-gendone are emitted and added to message.content", async () => {
+  const unstreamed = [
+    { t: "ai-genstart", api: 2, promptTokens: 40 },
+    { t: "ai-token", text: "Checking." },
+    { t: "ai-gendone", api: 2, reason: "stop", usage: { in: 40, out: 8 }, reused: 0, calls: [{ name: "read", args: '{"path":"notes.txt"}' }] },
+  ];
+  const room = scriptedRoom({ script: [unstreamed] });
+  const fn = install(room, { mode: "host", code: "TEST", model: "qwen3-1.7b" });
+  const r = await run(fn, { messages: [{ role: "user", content: "read notes.txt" }], tools: TOOLS });
+  assert.equal(r.msg.stopReason, "toolUse");
+  assert.deepEqual(r.types, ["start", "text_start", "text_delta", "text_end", "toolcall_start", "toolcall_delta", "toolcall_end", "done"]);
+  assert.equal(r.msg.content.length, 2);
+  assert.deepEqual(r.msg.content[0], { type: "text", text: "Checking." });
+  assert.equal(r.msg.content[1].type, "toolCall");
+  assert.equal(r.msg.content[1].name, "read");
+  assert.deepEqual(r.msg.content[1].arguments, { path: "notes.txt" });
+  assert.match(r.msg.content[1].id, /^call_[A-Za-z0-9]{24}$/);
+});
+
+test("stream: a tool call cut off at max_tokens is dropped from message.content and not replayed", async () => {
+  const cut = [
+    { t: "ai-genstart", api: 2, promptTokens: 40 },
+    { t: "ai-token", text: "Let me check." },
+    { t: "ai-call", i: 0, name: "read" },
+    { t: "ai-call", i: 0, a: '{"path":"no' },
+    { t: "ai-gendone", api: 2, reason: "max", usage: { in: 40, out: 12 }, reused: 0, calls: [], open: { i: 0, name: "read" } },
+  ];
+  const room = scriptedRoom({ script: [cut] });
+  const fn = install(room, { mode: "host", code: "TEST", model: "qwen3-1.7b" });
+  const r = await run(fn, { messages: [{ role: "user", content: "read notes.txt" }], tools: TOOLS });
+  assert.equal(r.msg.stopReason, "length");
+  assert.deepEqual(r.msg.content, [{ type: "text", text: "Let me check." }]);
+  const replay = toRequest({ messages: [{ role: "user", content: "read notes.txt" }, { role: "assistant", content: r.msg.content, stopReason: r.msg.stopReason }, { role: "user", content: "continue" }], tools: TOOLS });
+  assert.equal(replay.messages[1].calls, undefined);
+});
+
+test("stream: final calls reconcile by id so a different tool in ai-gendone replaces a streamed call", async () => {
+  const twoTools = [...TOOLS, { name: "write", description: "Write a file", parameters: { type: "object", properties: { path: { type: "string" } }, required: ["path"] } }];
+  const replaced = [
+    { t: "ai-genstart", api: 2, promptTokens: 40 },
+    { t: "ai-call", i: 0, name: "read" },
+    { t: "ai-call", i: 0, a: '{"path":"old.txt"}' },
+    { t: "ai-call", i: 0, end: 1 },
+    { t: "ai-gendone", api: 2, reason: "stop", usage: { in: 40, out: 10 }, reused: 0, calls: [{ name: "write", args: '{"path":"new.txt"}' }] },
+  ];
+  const room = scriptedRoom({ script: [replaced] });
+  const fn = install(room, { mode: "host", code: "TEST", model: "qwen3-1.7b" });
+  const r = await run(fn, { messages: [{ role: "user", content: "update file" }], tools: twoTools });
+  assert.equal(r.msg.stopReason, "toolUse");
+  assert.equal(r.msg.content.length, 1);
+  assert.equal(r.msg.content[0].type, "toolCall");
+  assert.equal(r.msg.content[0].name, "write");
+  assert.deepEqual(r.msg.content[0].arguments, { path: "new.txt" });
+});
+
 test("stream: an older host gets no tools; the chat says why", async () => {
   const room = scriptedRoom({ hostMeta: { api: 1 }, script: [] });
   const fn = install(room, { mode: "join", code: "TEST", model: "qwen3-1.7b" });
