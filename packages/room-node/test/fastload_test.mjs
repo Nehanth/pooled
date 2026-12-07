@@ -155,7 +155,8 @@ test("fastLoad: waits for all concurrent chunks to settle before recycling a sha
   const t0 = big[0], t1 = big[1], t2 = { ...big[1], shard: 1, name: `${big[1].name}_copy` };
   const chunk = Math.ceil(t0.byteLength / 2);
   let sab0 = null, sab1 = null, sab2 = null;
-  let releaseSibling = null;
+  let releaseSibling = null, releaseRepack = null, markRepackEntered = null;
+  const repackEntered = new Promise((resolve) => { markRepackEntered = resolve; });
   const multiSrc = {
     readInto: async (shard, o, len, into) => {
       if (shard === 0 && o === t0.byteOffset) {
@@ -175,28 +176,48 @@ test("fastLoad: waits for all concurrent chunks to settle before recycling a sha
     },
     bytesOf: (info) => src.bytesOf({ ...info, shard: 0 }),
   };
-  const noopPool = { threads: 2, repackShared: async () => null };
-  const fl = fastLoad({ src: multiSrc, G: { convert: convertEntry }, plan: [t0, t1, t2], pool: noopPool, chunk, minShared: 1000, aheadBytes: 1 });
+  let holdFirstRepack = true;
+  const holdingPool = {
+    threads: 2,
+    repackShared: async () => {
+      if (holdFirstRepack) {
+        holdFirstRepack = false;
+        markRepackEntered();
+        await new Promise((resolve) => { releaseRepack = resolve; });
+      }
+      return null;
+    },
+  };
+  const fl = fastLoad({ src: multiSrc, G: { convert: convertEntry }, plan: [t0, t1, t2], pool: holdingPool, chunk, minShared: 1000, aheadBytes: 1 });
   try {
     await assert.rejects(() => fl.bytesOf(as2d(t0)), /chunk 0 EIO/);
     assert.ok(sab0 && releaseSibling, "tensor 0 sibling chunk must still be in-flight");
-    const b1 = await fl.bytesOf(as2d(t1));
+    // bytesOf(t0)'s finally already pumped tensor 1 while tensor 0's sibling chunk is in-flight.
+    assert.ok(sab1, "tensor 1 read-ahead must have started");
     assert.notEqual(sab1, sab0, "tensor 1 must not reuse tensor 0's shared buffer while sibling chunk is still in-flight");
 
-    // Finish tensor 0's in-flight sibling chunk while tensor 1 holds sab1; sab1 must stay intact.
+    // Wait for tensor 1 to finish reading and hold its repack buffers so the free list is empty,
+    // then settle tensor 0's in-flight sibling chunk so sab0 is the only buffer returned to free.
+    await repackEntered;
+    assert.ok(releaseRepack, "tensor 1 repack should hold its buffers while testing sab0 return");
     releaseSibling();
     await new Promise((r) => setImmediate(r));
+    const bytesBeforeT2 = fl.stats.newBytes;
+
+    // bytesOf(t1)'s finally pumps tensor 2 while repack(t1) is still held, so tensor 2 must acquire sab0.
+    const b1 = await fl.bytesOf(as2d(t1));
+    assert.equal(sab2, sab0, "tensor 2 must reuse tensor 0's shared buffer once all sibling chunks settle");
+    assert.equal(fl.stats.newBytes, bytesBeforeT2, "no extra shared buffer allocation after settled return");
+
+    releaseRepack();
     const e1 = await fl.convert(as2d(t1), b1);
     same(e1, convertEntry(as2d(t1), await src.bytesOf(t1)));
-
-    // After tensor 0's chunks have all settled, its returned buffer is back in the pool for tensor 2.
-    const bytesBeforeT2 = fl.stats.newBytes;
     const b2 = await fl.bytesOf(as2d(t2));
-    assert.ok(sab2 === sab0 || sab2 === sab1, "tensor 2 must reuse a returned shared buffer once chunks settle");
-    assert.equal(fl.stats.newBytes, bytesBeforeT2, "no extra shared buffer allocation after settled return");
     const e2 = await fl.convert(as2d(t2), b2);
     same(e2, convertEntry(as2d(t2), await src.bytesOf(t1)));
   } finally {
+    releaseSibling?.();
+    releaseRepack?.();
     fl.close();
   }
 });
