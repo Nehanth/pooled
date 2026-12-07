@@ -26,7 +26,9 @@ export async function download(dir, key, { signal, onChange = () => {}, fetch, s
       onVerify: (d, t) => { st.state = "checking"; st.done = d; st.total = t; change(); } });
     st.state = "done"; st.done = st.total; change(true);
   } catch (e) {
-    st.state = "error"; st.error = e.type === "aborted" ? "stopped" : e.message; change(true);
+    st.state = "error";
+    st.error = e?.type === "aborted" || e?.name === "AbortError" || signal?.aborted ? "stopped" : (e?.message || String(e));
+    change(true);
   } finally { release?.(); }
   return st;
 }
@@ -35,13 +37,16 @@ export async function download(dir, key, { signal, onChange = () => {}, fetch, s
 export function pullLine(st) {
   if (!st) return "";
   if (st.state === "waiting") return "waiting for another download of it to finish";
-  if (st.state === "checking") return `checking the download (SHA-256 ${st.total ? Math.floor((st.done / st.total) * 100) : 0}%)`;
-  if (st.state === "done") return `downloaded (${fmtBytes(st.total)})`;
+  const total = Number.isFinite(st.total) && st.total > 0 ? st.total : 0;
+  const done = Number.isFinite(st.done) && st.done > 0 ? st.done : 0;
+  if (st.state === "checking") return `checking the download (SHA-256 ${total ? Math.min(100, Math.floor((done / total) * 100)) : 0}%)`;
+  if (st.state === "done") return `downloaded (${fmtBytes(total)})`;
   if (st.state === "error") return `download failed: ${st.error}`;
-  const pct = st.total ? Math.floor((st.done / st.total) * 100) : null;
-  const rate = st.bps ? `${st.bps >= 1e6 ? Math.round(st.bps / 1e6) : (st.bps / 1e6).toFixed(1)} MB/s` : null;
-  return [pct != null ? `${pct}%` : null, `${fmtBytes(st.done)}${st.total ? ` of ${fmtBytes(st.total)}` : ""}`, rate,
-    st.bps && st.total ? `${fmtEta((st.total - st.done) / st.bps)} left` : null].filter(Boolean).join(" · ");
+  const bps = Number.isFinite(st.bps) && st.bps > 0 ? st.bps : 0;
+  const pct = total ? Math.min(100, Math.floor((done / total) * 100)) : null;
+  const rate = bps ? `${bps >= 1e6 ? Math.round(bps / 1e6) : (bps / 1e6).toFixed(1)} MB/s` : null;
+  return [pct != null ? `${pct}%` : null, `${fmtBytes(done)}${total ? ` of ${fmtBytes(total)}` : ""}`, rate,
+    bps && total ? `${fmtEta(Math.max(0, total - done) / bps)} left` : null].filter(Boolean).join(" · ");
 }
 // the chat's notice while the host downloads (stream.js puts the header on it)
 export const downloadingMessage = (st, code) =>

@@ -43,7 +43,12 @@ export function parseRoom(input) {
 }
 
 export const defaultName = (host = os.hostname()) => `${String(host).split(".")[0].replace(/[^\w-]/g, "").slice(0, 28) || "this machine"} (OpenClaw)`;
-const off = (v) => /^(0|false|off|no)$/i.test(String(v ?? ""));
+const off = (v) => /^(0|false|off|no)$/i.test(String(v ?? "").trim());
+const pick = (ev, cv) => (ev != null && String(ev).trim() !== "" ? ev : cv);
+const num = (v) => (v == null || typeof v === "boolean" || String(v).trim() === "" ? NaN : Number(v));
+const posNum = (ev, cv) => { for (const v of [ev, cv]) { const n = num(v); if (Number.isFinite(n) && n > 0) return n; } return null; };
+const posInt = (ev, cv, fallback = null) => { for (const v of [ev, cv]) { const n = num(v); if (Number.isInteger(n) && n > 0) return n; } return fallback; };
+const nonNegNum = (ev, cv, fallback) => { for (const v of [ev, cv]) { const n = num(v); if (Number.isFinite(n) && n >= 0) return n; } return fallback; };
 
 // the settings, from plugins.entries.pooled.config (onboarding writes them) and POOLED_* env
 export function roomSettings(pluginConfig = {}, env = process.env) {
@@ -56,26 +61,26 @@ export function roomSettings(pluginConfig = {}, env = process.env) {
     // the invite key: from a link given in env (tests, scripts); onboarding keeps it in state.js
     key: env.POOLED_KEY || link?.key || null,
     model: env.POOLED_MODEL || c.model || "qwen3-1.7b",
-    pledgeGB: +(env.POOLED_PLEDGE_GB || c.pledgeGB || 0) || null,
-    minDevices: +(env.POOLED_MIN_DEVICES || c.minDevices || 1),
-    waitSeconds: +(env.POOLED_WAIT_S || c.waitSeconds || 120),
-    ctx: +(env.POOLED_CTX || c.ctx || 0) || null,
+    pledgeGB: posNum(env.POOLED_PLEDGE_GB, c.pledgeGB),
+    minDevices: posInt(env.POOLED_MIN_DEVICES, c.minDevices, 1),
+    waitSeconds: nonNegNum(env.POOLED_WAIT_S, c.waitSeconds, 120),
+    ctx: posInt(env.POOLED_CTX, c.ctx, null),
     signal: env.POOLED_SIGNAL || c.signal || null,
     modelDir: env.POOLED_MODELS || c.modelDir || modelsDir({ env }),
     name: env.POOLED_NAME || c.name || defaultName(),
     page: env.POOLED_PAGE || c.page || null,   // a room page other than pooled.run (local tests)
     // host: hold a device that has the code but not the invite link until /pooled allow (default on)
-    ask: !off(env.POOLED_ASK ?? c.ask),
+    ask: !off(pick(env.POOLED_ASK, c.ask)),
     // host: download a model that is not in the cache yet, in the background (default on); off streams
     // this machine's layers from Hugging Face at each start
-    pull: !off(env.POOLED_PULL ?? c.pull),
+    pull: !off(pick(env.POOLED_PULL, c.pull)),
     // host: when the room comes online, ask once with the last system prompt and tools, so the first
     // real question starts from their checkpoint (prewarm.js; default on)
-    prewarm: !off(env.POOLED_PREWARM ?? c.prewarm),
+    prewarm: !off(pick(env.POOLED_PREWARM, c.prewarm)),
     // other devices' API clients may ask this gateway's room: another OpenClaw in "join" mode, `pooled
     // serve`. On by default (the room page's default, and what a joined OpenClaw needs); false keeps this
     // machine's GPU queue and checkpoint cache to this OpenClaw alone
-    allowApiClients: !off(env.POOLED_ALLOW_API ?? c.allowApiClients),
+    allowApiClients: !off(pick(env.POOLED_ALLOW_API, c.allowApiClients)),
   };
 }
 
@@ -84,10 +89,10 @@ export function current() { return globalThis[KEY] || null; }
 // -> the room handle: { s, node, code, link, status(), close() }
 export function ensureRoom(settings, log = () => {}) {
   const cur = globalThis[KEY];
-  if (cur && cur.key === keyOf(settings)) return cur.ready;
+  if (cur && !cur.r?.closed && cur.key === keyOf(settings)) return cur.ready;
   if (cur) { cur.ready.then((r) => r.close()).catch(() => {}); globalThis[KEY] = null; }
-  const h = { key: keyOf(settings), s: settings };
-  h.ready = openRoom(settings, log).catch((err) => { if (globalThis[KEY] === h) globalThis[KEY] = null; throw err; });
+  const h = { key: keyOf(settings), s: settings, r: null };
+  h.ready = openRoom(settings, log).then((r) => { h.r = r; return r; }, (err) => { if (globalThis[KEY] === h) globalThis[KEY] = null; throw err; });
   globalThis[KEY] = h;
   return h.ready;
 }
@@ -153,7 +158,7 @@ async function openRoom(s, log) {
   r.node.on("hostgone", () => note("lost the link to the room's host"));
   r.node.on("loaded", (x) => note(`this device holds layers ${x.range[0]}-${x.range[1] - 1} of ${x.model}`));
   r.node.on("online", () => note("room online"));
-  r.close = async () => { r.closed = true; r.pullAbort?.abort(); try { await r.bridge?.leave?.(); } catch {} try { r.bridgeTry?.b?.destroy?.(); } catch {} try { await r.node?.close(); } catch {} };
+  r.close = async () => { r.closed = true; if (globalThis[KEY]?.r === r) globalThis[KEY] = null; r.pullAbort?.abort(); try { await r.bridge?.leave?.(); } catch {} try { r.bridgeTry?.b?.destroy?.(); } catch {} try { await r.node?.close(); } catch {} };
   r.status = () => status(r);
   note(`${s.mode === "host" ? "hosting" : "joined"} Pooled room ${fmtCode(r.code)}${s.mode === "host" ? " (/pooled link shows its invite link)" : ""}`);
   return r;
@@ -217,7 +222,19 @@ export async function ensureOnline(r, { signal, onWait = () => {}, waitPull = fa
   if (n.ai.online && !n.ai.degraded) return;
   if (r.pull && (r.pull.state === "waiting" || r.pull.state === "running" || r.pull.state === "checking")) {
     if (!waitPull) throw new PooledError("downloading", downloadingMessage(r.pull, code));
-    await r.pullP;
+    if (signal?.aborted || r.closed) throw new PooledError("abort", "aborted");
+    if (signal) {
+      let onAbort;
+      try {
+        await Promise.race([
+          r.pullP,
+          new Promise((_, rej) => { onAbort = () => rej(new PooledError("abort", "aborted")); signal.addEventListener("abort", onAbort, { once: true }); }),
+        ]);
+      } finally { signal.removeEventListener("abort", onAbort); }
+    } else {
+      await r.pullP;
+    }
+    if (signal?.aborted || r.closed) throw new PooledError("abort", "aborted");
   }
   const t0 = Date.now();
   let said = 0;
@@ -273,7 +290,7 @@ export async function admitted(r, { signal, lobbyMs = LOBBY_MS } = {}) {
   for (;;) {
     if (r.refused) throw new PooledError("denied", deniedMessage(r, r.refused));
     if (n.admission === "in") return;
-    if (signal?.aborted) throw new PooledError("abort", "aborted");
+    if (signal?.aborted || r.closed) throw new PooledError("abort", "aborted");
     if (Date.now() - t0 > lobbyMs) throw new PooledError("lobby", lobbyMessage(r));
     await new Promise((res) => setTimeout(res, 100));
   }
@@ -282,9 +299,12 @@ export async function admitted(r, { signal, lobbyMs = LOBBY_MS } = {}) {
 // The joined side: an API bridge to the room's host (created on first use). It shows the host this
 // device's pass, so the host sees one device, not a second join request.
 export async function bridgeFor(r, { signal, lobbyMs = LOBBY_MS } = {}) {
+  if (signal?.aborted || r.closed) throw new PooledError("abort", "aborted");
+  if (r.refused) throw new PooledError("denied", deniedMessage(r, r.refused));
   if (r.bridge && !r.bridge.kicked) return r.bridge;
   if (!r.bridgeTry) {
     const { Peer } = await r.P.setupNode({ webgpu: r.P.dawn });   // the room node's WebRTC stack, not a second one
+    if (signal?.aborted || r.closed) throw new PooledError("abort", "aborted");
     const b = new r.P.Bridge({ code: r.code, key: r.key, signal: r.s.signal, name: `${r.node.name} asks`, client: "OpenClaw", log: (m) => r.node.log(`[bridge] ${m}`), Peer });
     b.pass = validKey(r.node.pass) ? r.node.pass : null;
     const t = { b, done: false, err: null };
@@ -300,12 +320,13 @@ export async function bridgeFor(r, { signal, lobbyMs = LOBBY_MS } = {}) {
   const t = r.bridgeTry;
   let lobbyAt = null;
   for (;;) {
+    if (signal?.aborted || r.closed) throw new PooledError("abort", "aborted");
+    if (r.refused) throw new PooledError("denied", deniedMessage(r, r.refused));
     if (t.done) return t.b;
     if (t.err) {
       if (t.b.kicked) throw new PooledError("denied", deniedMessage(r, t.b.kicked));
       throw new PooledError("noroom", `could not reach Pooled room ${fmtCode(r.code)}'s host: ${t.err.message}`);
     }
-    if (signal?.aborted) throw new PooledError("abort", "aborted");
     if (t.b.waiting) { lobbyAt ??= Date.now(); if (Date.now() - lobbyAt > lobbyMs) throw new PooledError("lobby", lobbyMessage(r)); }
     await new Promise((res) => setTimeout(res, 100));
   }
@@ -325,7 +346,7 @@ export async function transport(r, { signal, lobbyMs = LOBBY_MS } = {}) {
   // wait for its ai-ready-all, then say so plainly
   const t0 = Date.now();
   while (!b.ready) {
-    if (signal?.aborted) throw new PooledError("abort", "aborted");
+    if (signal?.aborted || r.closed) throw new PooledError("abort", "aborted");
     if (b.kicked) throw new PooledError("off", `the host of Pooled room ${fmtCode(r.code)} closed the link: ${b.kicked}`);
     if (Date.now() - t0 > r.s.waitSeconds * 1000)
       throw new PooledError("waiting", `room ${fmtCode(r.code)} has no model running yet. Press Start on the room's host, or wait for it to finish loading, then ask again.`);
