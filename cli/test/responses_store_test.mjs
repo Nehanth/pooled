@@ -60,6 +60,45 @@ test("items are found by id while their response is stored", () => {
   assert.equal(s.item("msg_0"), null);
 });
 
+test("shared item_reference items remain resolvable while any referencing response is live", () => {
+  const shared = { id: "msg_shared", type: "message", role: "assistant", content: [{ type: "output_text", text: "hi" }] };
+
+  // deleting a later response that referenced r1's output must not drop r1's item
+  const s1 = new ResponseStore();
+  s1.put({ id: "r1", response: resp("r1", [shared]) });
+  s1.put({ id: "r2", response: resp("r2"), inputItems: [shared] });
+  s1.delete("r2");
+  assert.equal(s1.item("msg_shared"), shared);
+  s1.delete("r1");
+  assert.equal(s1.item("msg_shared"), null);
+  assert.equal(s1.items.size, 0);
+
+  // deleting or LRU-evicting the earlier owner must keep the item live for r2
+  const s2 = new ResponseStore({ max: 2 });
+  s2.put({ id: "r1", response: resp("r1", [shared]) });
+  s2.put({ id: "r2", response: resp("r2"), inputItems: [shared] });
+  s2.put({ id: "r3", response: resp("r3") });   // evicts r1
+  assert.equal(s2.get("r1"), null);
+  assert.equal(s2.item("msg_shared"), shared);
+  s2.delete("r2");
+  assert.equal(s2.item("msg_shared"), null);
+  assert.equal(s2.items.size, 0);
+
+  // expiring a later referencing response falls back to a still-fresh earlier owner
+  let now = 0;
+  const s3 = new ResponseStore({ ttlMs: 1000, now: () => now });
+  s3.put({ id: "r1", response: resp("r1", [shared]) });
+  s3.put({ id: "r2", response: resp("r2"), inputItems: [shared] });
+  now = 800;
+  assert.ok(s3.get("r1"), "refresh r1 while r2 stays idle");
+  now = 1200;
+  assert.equal(s3.item("msg_shared"), shared);
+  assert.equal(s3.size, 1, "expired r2 was cleaned up");
+  now = 3000;
+  assert.equal(s3.item("msg_shared"), null);
+  assert.equal(s3.items.size, 0);
+});
+
 test("outputMessages: reasoning, text and completed calls become one assistant turn", () => {
   const blob = "pooled1." + Buffer.from("exact reasoning").toString("base64url");
   assert.deepEqual(outputMessages([

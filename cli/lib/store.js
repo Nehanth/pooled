@@ -17,7 +17,7 @@ export class ResponseStore {
   constructor({ max = STORE_LIMITS.responses, bytes = STORE_LIMITS.bytes, ttlMs = STORE_LIMITS.ttlMs, now = () => Date.now() } = {}) {
     this.max = max; this.maxBytes = bytes; this.ttlMs = ttlMs; this.now = now;
     this.map = new Map();    // id -> entry, least recently used first
-    this.items = new Map();  // item id -> { rid, item } (for item_reference)
+    this.items = new Map();  // item id -> Map(rid -> item) (for item_reference)
     this.bytes = 0;
   }
   get size() { return this.map.size; }
@@ -33,9 +33,12 @@ export class ResponseStore {
   has(id) { return !!this.get(id); }
   // an item stored with any live response (output or input), or null
   item(itemId) {
-    const x = this.items.get(itemId);
-    if (!x || !this.get(x.rid)) return null;
-    return x.item;
+    const owners = this.items.get(itemId);
+    if (!owners) return null;
+    for (const [rid, item] of [...owners].reverse()) {
+      if (this.get(rid)) return item;
+    }
+    return null;
   }
   put({ id, response, history = [], output = [], inputItems = [] }) {
     this.delete(id);
@@ -45,7 +48,12 @@ export class ResponseStore {
     const e = { id, response, history, output, inputItems, bytes, at: this.now() };
     this.map.set(id, e);
     this.bytes += bytes;
-    for (const it of [...(response.output || []), ...inputItems]) if (it && typeof it.id === "string") this.items.set(it.id, { rid: id, item: it });
+    for (const it of [...(response.output || []), ...inputItems]) {
+      if (!it || typeof it.id !== "string" || !it.id) continue;
+      let owners = this.items.get(it.id);
+      if (!owners) { owners = new Map(); this.items.set(it.id, owners); }
+      owners.set(id, it);
+    }
     while (this.map.size > this.max || this.bytes > this.maxBytes) this.delete(this.map.keys().next().value);
     return true;
   }
@@ -54,7 +62,13 @@ export class ResponseStore {
     if (!e) return false;
     this.map.delete(id);
     this.bytes -= e.bytes;
-    for (const it of [...(e.response.output || []), ...e.inputItems]) if (it && this.items.get(it.id)?.rid === id) this.items.delete(it.id);
+    for (const it of [...(e.response.output || []), ...e.inputItems]) {
+      if (!it || typeof it.id !== "string" || !it.id) continue;
+      const owners = this.items.get(it.id);
+      if (!owners) continue;
+      owners.delete(id);
+      if (!owners.size) this.items.delete(it.id);
+    }
     return true;
   }
   // drop everything idle for longer than the TTL
