@@ -61,7 +61,7 @@ export function fastLoad({ src, G, plan, pool, aheadBytes = 3 * 2 ** 30, chunk =
     t.tr.c0 = performance.now();
     return pool.repackShared(info, bytes, out).then((e) => {
       t.tr.c1 = performance.now();
-      if (!e) { give(out.qs); give(out.sc); return null; }
+      if (!e || closed) { give(out.qs); give(out.sc); return null; }
       give(bytes.buffer);
       stats.repacked++;
       e.release = () => { give(out.qs); give(out.sc); e.release = null; };
@@ -80,7 +80,10 @@ export function fastLoad({ src, G, plan, pool, aheadBytes = 3 * 2 ** 30, chunk =
     }
     stats.reads++; stats.readBytes += len;
     t.tr.r0 = performance.now();
-    t.p = Promise.all(parts).then(() => { t.tr.r1 = performance.now(); return into; });
+    t.p = Promise.all(parts).then(
+      () => { t.tr.r1 = performance.now(); return into; },
+      (err) => { if (sab) Promise.allSettled(parts).then(() => give(sab)); throw err; },
+    );
     if (sab) { t.conv = t.p.then((b) => (closed ? null : repack(t, b))); t.conv.catch(() => {}); }
     else if (requant(info)) {
       t.conv = t.p.then((b) => (closed ? null : pool.convert(as2d(info), b, { any: true })), () => null).catch(() => null);
@@ -136,9 +139,8 @@ export function fastLoad({ src, G, plan, pool, aheadBytes = 3 * 2 ** 30, chunk =
       const e = conv ? await conv : null;
       if (e) { e.shape = info.shape; return e; }
       stats.inline++;
-      const r = await fallback(info, bytes);   // a fresh entry: the input is free once it returns
-      if (t) give(bytes.buffer);
-      return r;
+      try { return await fallback(info, bytes); }   // a fresh entry: the input is free once it returns
+      finally { if (t) give(bytes.buffer); }
     }
   }
 }
