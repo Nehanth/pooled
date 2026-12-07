@@ -2,6 +2,7 @@
 // slices, is byte for byte what the inline conversion (engine/gguf.js convertEntry) makes.
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -53,7 +54,8 @@ test("convertPool: concurrent calls share one startup and close prevents worker 
   const stamp = path.join(dir, "starts.txt");
   const realWorker = new URL("../convert_worker.js", import.meta.url).href;
   const wrapper = path.join(dir, "counting_worker.mjs");
-  fs.writeFileSync(wrapper, `import fs from "node:fs";\nfs.appendFileSync(${JSON.stringify(stamp)}, "1");\nawait import(${JSON.stringify(realWorker)});\n`);
+  fs.writeFileSync(wrapper, `import { execFile } from "node:child_process";
+import fs from "node:fs";\nfs.appendFileSync(${JSON.stringify(stamp)}, "1");\nawait import(${JSON.stringify(realWorker)});\n`);
   const pool = convertPool({ threads: 2, minBytes: 0, workerURL: pathToFileURL(wrapper) });
   try {
     const { info, bytes } = q41(8, 64);
@@ -130,5 +132,46 @@ test("convertPool: undersized repackShared output returns null without breaking 
     assert.deepEqual(Buffer.from(good.qs), Buffer.from(convertEntry(q4Info, srcBytes).qs));
   } finally {
     await pool.close();
+  }
+});
+
+test("convertPool: in-flight jobs keep the event loop alive and an idle pool lets the process exit", { timeout: 10000 }, async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pooled-convert-ref-"));
+  const convURL = new URL("../convert.js", import.meta.url).href;
+  const ggufURL = new URL("../../../engine/gguf.js", import.meta.url).href;
+  const runNode = (script) => new Promise((resolve, reject) => {
+    execFile(process.execPath, [script], { timeout: 5000 }, (err, stdout, stderr) => {
+      if (err) reject(Object.assign(err, { stdout, stderr }));
+      else resolve({ stdout, stderr });
+    });
+  });
+  try {
+    const slowExitWorker = path.join(dir, "slow_exit_worker.mjs");
+    fs.writeFileSync(slowExitWorker, `import { parentPort } from "node:worker_threads";\nparentPort.on("message", () => setTimeout(() => process.exit(1), 60));\n`);
+    const inflightScript = path.join(dir, "inflight.mjs");
+    fs.writeFileSync(inflightScript, [
+      `import { convertPool } from ${JSON.stringify(convURL)};`,
+      `import { GGML_Q4_1 } from ${JSON.stringify(ggufURL)};`,
+      `const pool = convertPool({ threads: 2, minBytes: 0, workerURL: new URL(${JSON.stringify(pathToFileURL(slowExitWorker).href)}) });`,
+      `const info = { ggmlType: GGML_Q4_1, shape: [4, 64], nElems: 256, byteLength: 160 };`,
+      `const got = await pool.convert(info, new Uint8Array(160));`,
+      `console.log("INFLIGHT_OK:" + got.kind);`,
+    ].join("\n"));
+    const r1 = await runNode(inflightScript);
+    assert.match(r1.stdout, /INFLIGHT_OK:q8/);
+
+    const idleScript = path.join(dir, "idle.mjs");
+    fs.writeFileSync(idleScript, [
+      `import { convertPool } from ${JSON.stringify(convURL)};`,
+      `import { GGML_Q4_1 } from ${JSON.stringify(ggufURL)};`,
+      `const pool = convertPool({ threads: 2, minBytes: 0 });`,
+      `const info = { ggmlType: GGML_Q4_1, shape: [4, 64], nElems: 256, byteLength: 160 };`,
+      `const got = await pool.convert(info, new Uint8Array(160));`,
+      `console.log("IDLE_OK:" + got.kind);`,
+    ].join("\n"));
+    const r2 = await runNode(idleScript);
+    assert.match(r2.stdout, /IDLE_OK:q8/);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
   }
 });

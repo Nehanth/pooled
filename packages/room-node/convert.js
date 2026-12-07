@@ -16,8 +16,13 @@ const inline = (t) => t === GGML_Q8_0 || t === GGML_Q4_0 || t === GGML_F32 || t 
 export function convertPool({ threads = Math.max(1, Math.min(8, (os.availableParallelism?.() ?? os.cpus().length) - 2)),
   minBytes = 8 * 2 ** 20, workerURL = new URL("./convert_worker.js", import.meta.url), log = () => {} } = {}) {
   let workers = null, starting = null, broken = false, closed = false, seq = 0;
-  const waiting = new Map();
-  const rejectAll = (err) => { for (const p of waiting.values()) p.reject(err); waiting.clear(); };
+  const waiting = new Map(), busy = new Map();
+  const bump = (w, d) => {
+    const n = (busy.get(w) || 0) + d;
+    if (n > 0) { busy.set(w, n); if (n === d) w.ref(); }
+    else { busy.delete(w); w.unref(); }
+  };
+  const rejectAll = (err) => { for (const p of waiting.values()) { bump(p.w, -1); p.reject(err); } waiting.clear(); };
   const terminateAll = (ws) => Promise.all((ws || []).map((w) => w.terminate().catch(() => {})));
   const failPool = (err) => {
     if (closed) return;
@@ -37,9 +42,9 @@ export function convertPool({ threads = Math.max(1, Math.min(8, (os.availablePar
         for (let i = 0; i < threads; i++) {
           const w = new Worker(workerURL);
           w.unref();   // an idle pool never holds the process open
-          w.on("message", (m) => { const p = waiting.get(m.id); if (!p) return; waiting.delete(m.id); m.error ? p.reject(new Error(m.error)) : p.resolve(m); });
+          w.on("message", (m) => { const p = waiting.get(m.id); if (!p) return; waiting.delete(m.id); bump(w, -1); m.error ? p.reject(new Error(m.error)) : p.resolve(m); });
           w.on("error", (e) => failPool(e));
-          w.on("exit", (code) => { if (!closed && !broken) failPool(new Error(`worker exited with code ${code}`)); });
+          w.on("exit", (code) => { busy.delete(w); w.unref(); if (!closed && !broken) failPool(new Error(`worker exited with code ${code}`)); });
           ws.push(w);
         }
       } catch (e) {
@@ -55,7 +60,13 @@ export function convertPool({ threads = Math.max(1, Math.min(8, (os.availablePar
     })();
     try { return await starting; } finally { starting = null; }
   }
-  const run = (w, msg, transfer) => new Promise((resolve, reject) => { const id = ++seq; waiting.set(id, { resolve, reject }); w.postMessage({ id, ...msg }, transfer); });
+  const run = (w, msg, transfer) => new Promise((resolve, reject) => {
+    const id = ++seq;
+    waiting.set(id, { w, resolve, reject });
+    bump(w, 1);
+    try { w.postMessage({ id, ...msg }, transfer); }
+    catch (e) { waiting.delete(id); bump(w, -1); reject(e); }
+  });
   async function requant(info, bytes) {
     const [rows, cols] = info.shape, rowBytes = ggmlTypeBytes(info.ggmlType, cols);
     const ws = await start();
