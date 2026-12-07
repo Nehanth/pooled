@@ -141,24 +141,32 @@ export async function fetchRelay(fetchImpl, url = RELAY_ENDPOINT, timeoutMs = RE
   if (typeof fetchImpl !== "function") return null;
   const ac = typeof AbortController === "function" ? new AbortController() : null;
   let timer;
-  try {
-    const got = await Promise.race([
-      fetchImpl(url, { method: "POST", cache: "no-store", credentials: "same-origin", signal: ac?.signal }),
-      new Promise((_, rej) => { timer = setTimeout(() => { try { ac?.abort(); } catch {} rej(new Error("timeout")); }, timeoutMs); }),
-    ]);
-    if (!got || got.status !== 200) return null;
-    const j = await got.json();
-    const iceServers = cleanRelayServers(j?.iceServers);
-    if (!iceServers.length) return null;
-    const ttl = Number.isFinite(+j.ttl) && +j.ttl > 0 ? +j.ttl : 3600;
-    return { iceServers, ttl, expiresAt: Number.isFinite(+j.expiresAt) ? +j.expiresAt : null, provider: typeof j.provider === "string" ? j.provider : "" };
-  } catch { return null; }
+  const cancel = new Promise((resolve) => {
+    timer = setTimeout(() => { try { ac?.abort(); } catch {} resolve(null); }, timeoutMs);
+  });
+  const request = (async () => {
+    try {
+      const got = await fetchImpl(url, { method: "POST", cache: "no-store", credentials: "same-origin", signal: ac?.signal });
+      if (!got || got.status !== 200) return null;
+      const j = await got.json();
+      const iceServers = cleanRelayServers(j?.iceServers);
+      if (!iceServers.length) return null;
+      const ttl = Number.isFinite(+j.ttl) && +j.ttl > 0 ? +j.ttl : 3600;
+      return { iceServers, ttl, expiresAt: Number.isFinite(+j.expiresAt) ? +j.expiresAt : null, provider: typeof j.provider === "string" ? j.provider : "" };
+    } catch { return null; }
+  })();
+  try { return await Promise.race([request, cancel]); }
   finally { clearTimeout(timer); }
 }
 
+const MAX_REFRESH_MS = 2147483647;   // max 32-bit signed int delay accepted by setTimeout
+
 // when to fetch fresh credentials: at 3/4 of their lifetime (new links made after that use them),
-// never sooner than a minute
-export const refreshInMs = (ttl) => Math.max(60000, Math.floor((+ttl || 3600) * 750));
+// never sooner than a minute and clamped to the max 32-bit setTimeout delay
+export const refreshInMs = (ttl) => {
+  const secs = Number.isFinite(+ttl) && +ttl > 0 ? +ttl : 3600;
+  return Math.min(MAX_REFRESH_MS, Math.max(60000, Math.floor(secs * 750)));
+};
 
 // Put new relay servers into the RTCConfiguration object PeerJS holds (it keeps the same object
 // and reads it for every new RTCPeerConnection): the old relay entries out, the new ones in.
@@ -203,13 +211,13 @@ export function classifyCandidates(cands) {
 // or null when it can't tell (no RTCPeerConnection, an error). Costs a few STUN packets.
 export async function probeUdp(PC, stun = STUN, timeoutMs = 4000) {
   if (typeof PC !== "function") return null;
-  let pc;
+  let pc, t;
   try {
     pc = new PC({ iceServers: [stun] });
     const cands = [];
     pc.createDataChannel("probe");
     const done = new Promise((res) => {
-      const t = setTimeout(res, timeoutMs);
+      t = setTimeout(res, timeoutMs);
       pc.onicecandidate = (e) => {
         if (!e.candidate) { clearTimeout(t); res(); return; }
         cands.push(e.candidate.candidate);
@@ -220,7 +228,7 @@ export async function probeUdp(PC, stun = STUN, timeoutMs = 4000) {
     await done;
     return classifyCandidates(cands);
   } catch { return null; }
-  finally { try { pc?.close(); } catch {} }
+  finally { clearTimeout(t); try { pc?.close(); } catch {} }
 }
 
 export const WORK_DOCS = "https://github.com/Nehanth/pooled/blob/main/docs/rooms-at-work.md";
