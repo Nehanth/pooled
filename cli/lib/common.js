@@ -287,11 +287,10 @@ export function normalizeMessages(messages, { system = "", log = () => {} } = {}
     let cur = { ...m };
     if (cur.calls) cur.calls = cur.calls.slice();
     if (pending.length) {
-      if (cur.role === "user") {
+      if (out[out.length - 1]?.role === "tool" && cur.role !== "tool") flushPending();
+      else if (cur.role === "user") {
         cur.text = pending.join("\n\n") + (cur.text ? "\n\n" + cur.text : "");
         pending = [];
-      } else if (cur.role === "assistant") {
-        flushPending();
       }
       // cur.role === "tool": keep pending buffered so tool results stay contiguous right after
       // the assistant's tool calls (and reorder cleanly by call id) before any aside note.

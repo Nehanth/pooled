@@ -385,4 +385,30 @@ test("normalizeMessages: mid-conversation system notes do not split tool results
     { role: "assistant", text: "Sunny and 09:00." },
     { role: "user", text: "Thanks" },
   ]);
+  // 3. [tool, system, user] keeps the system note as an aside after tool results
+  const toolSystemUser = normalizeMessages([
+    { role: "user", text: "Paris and Tokyo?" },
+    { role: "assistant", text: "", calls },
+    { role: "tool", id: "call_a", text: "sunny" },
+    { role: "system", text: "Be concise." },
+    { role: "user", text: "What next?" },
+  ]);
+  assert.deepEqual(toolSystemUser.messages, [
+    { role: "user", text: "Paris and Tokyo?" },
+    { role: "assistant", text: "", calls },
+    { role: "tool", id: "call_a", text: "sunny" },
+    { role: "user", text: "Be concise.", aside: true },
+    { role: "user", text: "What next?" },
+  ]);
+  // 4. [assistant, system, assistant, user] merges consecutive assistant turns and folds note into user
+  const assistantSystemAssistantUser = normalizeMessages([
+    { role: "assistant", text: "Part 1." },
+    { role: "system", text: "Note." },
+    { role: "assistant", text: "Part 2." },
+    { role: "user", text: "Question" },
+  ]);
+  assert.deepEqual(assistantSystemAssistantUser.messages, [
+    { role: "assistant", text: "Part 1.\n\nPart 2." },
+    { role: "user", text: "Note.\n\nQuestion" },
+  ]);
 });
