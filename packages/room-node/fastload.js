@@ -82,7 +82,7 @@ export function fastLoad({ src, G, plan, pool, aheadBytes = 3 * 2 ** 30, chunk =
     t.tr.r0 = performance.now();
     t.p = Promise.all(parts).then(
       () => { t.tr.r1 = performance.now(); return into; },
-      (err) => { if (sab) give(sab); throw err; },
+      (err) => { if (sab) Promise.allSettled(parts).then(() => give(sab)); throw err; },
     );
     if (sab) { t.conv = t.p.then((b) => (closed ? null : repack(t, b))); t.conv.catch(() => {}); }
     else if (requant(info)) {

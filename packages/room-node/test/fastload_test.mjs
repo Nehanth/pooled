@@ -107,12 +107,10 @@ test("fastLoad: returns shared input buffers when readInto fails or fallback con
   const big = tensors.filter((t) => t.ggmlType === GGML_Q4_0);
   assert.equal(big.length, 2);
 
-  // Case 1: readInto rejects on tensor 0 -> shared buffer must be returned and reused by tensor 1.
+  // Case 1: readInto rejects on tensor 0 -> subsequent tensor 1 still loads and converts cleanly.
   let failFirst = true;
-  const seenBuffers = new Set();
   const flakySrc = {
     readInto: async (shard, o, len, into) => {
-      seenBuffers.add(into.buffer);
       if (failFirst && o === big[0].byteOffset) {
         failFirst = false;
         throw new Error("simulated EIO");
@@ -127,7 +125,6 @@ test("fastLoad: returns shared input buffers when readInto fails or fallback con
   const b1 = await fl1.bytesOf(as2d(big[1]));
   const e1 = await fl1.convert(as2d(big[1]), b1);
   same(e1, convertEntry(as2d(big[1]), await src.bytesOf(big[1])));
-  assert.equal(seenBuffers.size, 1, "tensor 1 must reuse tensor 0's shared buffer after readInto failure");
   fl1.close();
 
   // Case 2: inline fallback throws on tensor 0 -> shared input buffer must still be returned for tensor 1.
@@ -150,4 +147,56 @@ test("fastLoad: returns shared input buffers when readInto fails or fallback con
   same(e1b, convertEntry(as2d(big[1]), await src.bytesOf(big[1])));
   assert.equal(fl2.stats.newBytes, bytesBeforeT1b, "tensor 1 must reuse tensor 0's shared buffers after fallback throw");
   fl2.close();
+});
+
+test("fastLoad: waits for all concurrent chunks to settle before recycling a shared buffer after readInto failure", { timeout: 5000 }, async () => {
+  const { tensors, src } = toyFile();
+  const big = tensors.filter((t) => t.ggmlType === GGML_Q4_0);
+  const t0 = big[0], t1 = big[1], t2 = { ...big[1], shard: 1, name: `${big[1].name}_copy` };
+  const chunk = Math.ceil(t0.byteLength / 2);
+  let sab0 = null, sab1 = null, sab2 = null;
+  let releaseSibling = null;
+  const multiSrc = {
+    readInto: async (shard, o, len, into) => {
+      if (shard === 0 && o === t0.byteOffset) {
+        sab0 = into.buffer;
+        throw new Error("chunk 0 EIO");
+      }
+      if (shard === 0 && o > t0.byteOffset && o < t0.byteOffset + t0.byteLength) {
+        sab0 = into.buffer;
+        await new Promise((resolve) => { releaseSibling = resolve; });
+        // Late write after sibling chunk 0 already failed must never hit tensor 1's buffer.
+        into.fill(0xaa);
+        return;
+      }
+      if (shard === 0 && o >= t1.byteOffset) sab1 = into.buffer;
+      if (shard === 1) sab2 = into.buffer;
+      return src.readInto(0, o, len, into);
+    },
+    bytesOf: (info) => src.bytesOf({ ...info, shard: 0 }),
+  };
+  const noopPool = { threads: 2, repackShared: async () => null };
+  const fl = fastLoad({ src: multiSrc, G: { convert: convertEntry }, plan: [t0, t1, t2], pool: noopPool, chunk, minShared: 1000, aheadBytes: 1 });
+  try {
+    await assert.rejects(() => fl.bytesOf(as2d(t0)), /chunk 0 EIO/);
+    assert.ok(sab0 && releaseSibling, "tensor 0 sibling chunk must still be in-flight");
+    const b1 = await fl.bytesOf(as2d(t1));
+    assert.notEqual(sab1, sab0, "tensor 1 must not reuse tensor 0's shared buffer while sibling chunk is still in-flight");
+
+    // Finish tensor 0's in-flight sibling chunk while tensor 1 holds sab1; sab1 must stay intact.
+    releaseSibling();
+    await new Promise((r) => setImmediate(r));
+    const e1 = await fl.convert(as2d(t1), b1);
+    same(e1, convertEntry(as2d(t1), await src.bytesOf(t1)));
+
+    // After tensor 0's chunks have all settled, its returned buffer is back in the pool for tensor 2.
+    const bytesBeforeT2 = fl.stats.newBytes;
+    const b2 = await fl.bytesOf(as2d(t2));
+    assert.ok(sab2 === sab0 || sab2 === sab1, "tensor 2 must reuse a returned shared buffer once chunks settle");
+    assert.equal(fl.stats.newBytes, bytesBeforeT2, "no extra shared buffer allocation after settled return");
+    const e2 = await fl.convert(as2d(t2), b2);
+    same(e2, convertEntry(as2d(t2), await src.bytesOf(t1)));
+  } finally {
+    fl.close();
+  }
 });

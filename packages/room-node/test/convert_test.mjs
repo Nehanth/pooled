@@ -51,7 +51,7 @@ test("convertPool: converts inline when the workers can't start", async () => {
 test("convertPool: concurrent calls share one startup and close prevents worker respawn", { timeout: 5000 }, async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pooled-convert-"));
   const stamp = path.join(dir, "starts.txt");
-  const realWorker = pathToFileURL(path.resolve("packages/room-node/convert_worker.js")).href;
+  const realWorker = new URL("../convert_worker.js", import.meta.url).href;
   const wrapper = path.join(dir, "counting_worker.mjs");
   fs.writeFileSync(wrapper, `import fs from "node:fs";\nfs.appendFileSync(${JSON.stringify(stamp)}, "1");\nawait import(${JSON.stringify(realWorker)});\n`);
   const pool = convertPool({ threads: 2, minBytes: 0, workerURL: pathToFileURL(wrapper) });
