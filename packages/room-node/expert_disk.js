@@ -84,7 +84,9 @@ export function sharedReads(onJoin = () => {}) {
     if (ws) { onJoin(); return new Promise((resolve, reject) => ws.push({ resolve, reject })); }
     const waiters = [];
     shares.set(key, waiters);
-    return make().then(
+    let p;
+    try { p = make(); } catch (err) { shares.delete(key); return Promise.reject(err); }
+    return p.then(
       (v) => {
         shares.delete(key);
         for (const w of waiters) { try { w.resolve(copy(v)); } catch (err) { w.reject(err); } }
@@ -97,7 +99,7 @@ export function sharedReads(onJoin = () => {}) {
 export function expertDiskReader({ paths, threads = defaultDiskThreads(), chunkBytes = MiB, ringSlots = 32, slotBytes = 4 * MiB,
   perWorker = 2, maxRespawns = threads, workerURL = new URL("./expert_disk_worker.js", import.meta.url) } = {}) {
   if (!paths?.length) throw new Error("expertDiskReader: paths (one local GGUF file per shard) are required");
-  let workers = null, closed = false, seq = 0;
+  let workers = null, closed = false, closing = null, seq = 0;
   let dead = null, worked = false;   // dead: the error every request gets once no worker is left; worked: a job finished
   const jobs = [], waiting = new Map();   // queued chunk jobs; id -> { resolve, reject, w }
   const inflight = new Map();   // range key -> the read every overlapping request shares
@@ -126,11 +128,12 @@ export function expertDiskReader({ paths, threads = defaultDiskThreads(), chunkB
     const lost = (err) => {   // a worker that died fails the chunks it had; a replacement takes its place
       if (!workers?.includes(w)) return;
       workers.splice(workers.indexOf(w), 1);
+      w.busy = 0; w.unref();
+      w.terminate().catch(() => {});
       stats.lost++;
       for (const [id, p] of waiting) if (p.w === w) { waiting.delete(id); p.reject(err); }
       if (!closed && worked && stats.respawns < maxRespawns) {
-        stats.respawns++;
-        try { workers.push(spawn(Worker)); } catch {}
+        try { const next = spawn(Worker); workers.push(next); stats.respawns++; } catch {}
       }
       if (!workers.length) die(err);
       pump();
@@ -158,7 +161,12 @@ export function expertDiskReader({ paths, threads = defaultDiskThreads(), chunkB
       const j = jobs.shift();
       waiting.set(j.msg.id, { resolve: j.resolve, reject: j.reject, w });
       if (w.busy++ === 0) w.ref();
-      w.postMessage(j.msg);
+      try { w.postMessage(j.msg); }
+      catch (err) {
+        waiting.delete(j.msg.id);
+        if (--w.busy === 0) w.unref();
+        j.reject(err);
+      }
     }
   }
   function run(msg) {
@@ -234,16 +242,18 @@ export function expertDiskReader({ paths, threads = defaultDiskThreads(), chunkB
       r = { refs: 0, slot: null };
       r.ready = (async () => {
         const slot = r.slot = await slotFor(p.qsBytes + p.scBytes);
-        const scBase = slot.base + p.qsBytes;
-        new Uint8Array(slot.sab, scBase, p.scBytes).fill(0, ((p.rows * p.cols) / 32) * 2);   // the padding no chunk writes
-        const per = rowsPerJob(p);
-        const ps = [];
-        for (let r0 = 0; r0 < p.rows; r0 += per) {
-          const rc = Math.min(per, p.rows - r0);
-          ps.push(run({ shard: p.shard, off: p.off + r0 * p.rowBytes, len: rc * p.rowBytes, dst: slot.sab, dstOff: slot.base + r0 * p.qsRow,
-            conv: { ggmlType: p.ggmlType, rows: rc, cols: p.cols, scOff: scBase + ((r0 * p.cols) / 32) * 2 } }));
-        }
-        try { await all(ps); } catch (err) { freeSlot(slot); throw err; }
+        try {
+          const scBase = slot.base + p.qsBytes;
+          new Uint8Array(slot.sab, scBase, p.scBytes).fill(0, ((p.rows * p.cols) / 32) * 2);   // the padding no chunk writes
+          const per = rowsPerJob(p);
+          const ps = [];
+          for (let r0 = 0; r0 < p.rows; r0 += per) {
+            const rc = Math.min(per, p.rows - r0);
+            ps.push(run({ shard: p.shard, off: p.off + r0 * p.rowBytes, len: rc * p.rowBytes, dst: slot.sab, dstOff: slot.base + r0 * p.qsRow,
+              conv: { ggmlType: p.ggmlType, rows: rc, cols: p.cols, scOff: scBase + ((r0 * p.cols) / 32) * 2 } }));
+          }
+          await all(ps);
+        } catch (err) { freeSlot(slot); throw err; }
         stats.parts++; stats.bytes += p.len;
       })();
       inflight.set(key, r);
@@ -321,27 +331,34 @@ export function expertDiskReader({ paths, threads = defaultDiskThreads(), chunkB
     readExpert(parts, e) { return Promise.all(parts.map((info) => readPart(info, e))); },
     // stops the workers (each closes its fds first); what is still queued, running or waiting for a slot fails
     // now. A lease still held stays readable (its views keep the ring alive); release() after close is a no-op
-    async close() {
-      if (closed) return;
+    close() {
+      if (closing) return closing;
       closed = true;
-      const err = new Error("expert disk reader is closed");
-      while (jobs.length) jobs.shift().reject(err);
-      for (const w of slotWaiters.splice(0)) w.reject(err);
-      // a chunk still running may write into its slot after this; nothing hands that slot out again
-      for (const [id, p] of waiting) { waiting.delete(id); p.reject(err); }
-      await starting?.catch(() => {});
-      const ws = workers || [];
-      workers = null;
-      await Promise.all(ws.map(async (w) => {
-        w.ref();
-        await new Promise((resolve) => {
-          const t = setTimeout(resolve, 2000);
-          w.on("message", (m) => { if (m.closed) { clearTimeout(t); resolve(); } });
-          w.postMessage({ id: 0, close: true });
-        });
-        await w.terminate().catch(() => {});
-      }));
-      ring = null; free = [];
+      closing = (async () => {
+        const err = new Error("expert disk reader is closed");
+        while (jobs.length) jobs.shift().reject(err);
+        for (const w of slotWaiters.splice(0)) w.reject(err);
+        // a chunk still running may write into its slot after this; nothing hands that slot out again
+        for (const [id, p] of waiting) { waiting.delete(id); p.reject(err); }
+        await starting?.catch(() => {});
+        const ws = workers || [];
+        workers = null;
+        await Promise.all(ws.map(async (w) => {
+          w.ref();
+          await new Promise((resolve) => {
+            let done = false;
+            const finish = () => { if (done) return; done = true; clearTimeout(t); resolve(); };
+            const t = setTimeout(finish, 2000);
+            w.on("message", (m) => { if (m?.closed) finish(); });
+            w.once("exit", finish);
+            w.once("error", finish);
+            try { w.postMessage({ id: 0, close: true }); } catch { finish(); }
+          });
+          await w.terminate().catch(() => {});
+        }));
+        ring = null; free = [];
+      })();
+      return closing;
     },
   };
 }
