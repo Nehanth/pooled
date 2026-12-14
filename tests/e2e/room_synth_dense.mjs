@@ -41,6 +41,7 @@
 //
 // Needs playwright + peer + peerjs importable: NODE_PATH=<node_modules dir> or a node_modules next
 // to the repo. CHROMIUM=<path> overrides the browser binary.
+import { synthCatalogue } from "./synth_catalogue.mjs";
 import fs from "fs";
 import os from "os";
 import path from "path";
@@ -350,6 +351,7 @@ peerServer.stderr.on("data", (d) => { peerErr += d; });
 // engine/autotune.js is swapped for a fixed pick unless --real-autotune: the real one times a
 // 17408x5120 GEMV (the 27B's FFN) for five configs, which takes more than 10 minutes on SwiftShader
 const extra = {};
+extra["/room/models.js"] = synthCatalogue(tmp, MODEL_KEY, modelBytes.length);
 if (!flag("real-autotune")) {
   const stub = path.join(tmp, "autotune.js");
   fs.writeFileSync(stub, `// e2e stub (tests/e2e/room_synth.mjs): fixed cooperative-GEMV config, no timing\nexport async function autotuneCoop() { return { wg: globalThis.__e2eWG || ${+arg("wg", 64)}, rows: globalThis.__e2eRows || ${+arg("rows", 4)}, results: [], stub: true }; }\n`);
