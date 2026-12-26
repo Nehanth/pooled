@@ -163,6 +163,96 @@ test("pull: a big file comes in several ranges at once, resumes each after an ab
   } finally { srv.close(); fs.rmSync(dir, { recursive: true, force: true }); }
 });
 
+test("pull: an empty 200 to a single range request keeps the existing prefix", async () => {
+  const { srv, base } = await server();
+  const dir = tmp();
+  try {
+    const f = { name: "Fake-Q8.gguf", url: base + "/Fake-Q8.gguf", bytes: BODY.length, sha256: SHA };
+    const dest = path.join(dir, f.name);
+    fs.writeFileSync(dest + ".part", BODY.subarray(0, 1024));
+    await assert.rejects(pullFile(f, dir, { segments: 1, fetch: async (_, opts) => {
+      assert.equal(opts.headers.range, "bytes=1024-");
+      return new Response("");
+    } }), (e) => e.type === "short");
+    const retried = await pullFile(f, dir, { segments: 1 });
+    assert.equal(retried.resumedFrom, 1024);
+    assert.deepEqual(fs.readFileSync(dest), BODY);
+  } finally { srv.close(); fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+for (const [failure, retry] of [["aborted", 2], ["empty", 2], ["aborted", 1]]) {
+  test(`pull: ${failure} fallback after ignored ranges, then a ${retry === 1 ? "single-connection" : "segmented"} retry`, async () => {
+    const { srv, base } = await server();
+    const dir = tmp();
+    try {
+      const f = { name: "Fake-Q8.gguf", url: `${base}/Fake-Q8.gguf`, bytes: BODY.length, sha256: SHA };
+      const dest = path.join(dir, f.name), ac = new AbortController();
+      const seg = { segments: 2, minSegmentedBytes: 0 };
+      fs.writeFileSync(dest + ".part", BODY.subarray(0, 1024));
+      await assert.rejects(pullFile(f, dir, { ...seg, signal: ac.signal, fetch: async (_, opts) => {
+        if (opts.headers?.range) return new Response(null, { status: 200 });
+        if (failure === "empty") return new Response("");
+        ac.abort();
+        throw ac.signal.reason;
+      } }), (e) => e.type === (failure === "empty" ? "short" : "aborted"));
+      assert.ok(fs.existsSync(dest + ".part.json"));
+      const r = await pullFile(f, dir, { ...seg, segments: retry });
+      assert.equal(r.resumedFrom, 1024);
+      assert.deepEqual(fs.readFileSync(dest), BODY);
+    } finally { srv.close(); fs.rmSync(dir, { recursive: true, force: true }); }
+  });
+}
+
+for (const [segments, status] of [[1, 200], [1, 416], [4, 200]]) {
+  test(`pull: stopping at HTTP ${status} fallback keeps the prefix (segments=${segments})`, async () => {
+    const { srv, base, seen } = await server();
+    const dir = tmp(), ac = new AbortController();
+    try {
+      const f = { name: "Fake-Q8.gguf", url: base + "/Fake-Q8.gguf", bytes: BODY.length, sha256: SHA };
+      const part = path.join(dir, f.name + ".part"), had = BODY.length - 1024;
+      fs.writeFileSync(part, BODY.subarray(0, had)); // one remaining range
+      let requests = 0;
+      const fetch = async () => {
+        requests++;
+        if (ac.signal.aborted) throw ac.signal.reason;
+        if (segments === 1 && status === 200) { ac.abort(); return new Response(BODY); }
+        // The 416 and segmented paths cancel the response before retrying.
+        return new Response(new ReadableStream({ cancel() { ac.abort(); } }), { status });
+      };
+      await assert.rejects(pullFile(f, dir, { segments, minSegmentedBytes: 0, fetch, signal: ac.signal }),
+        (e) => e.type === "aborted");
+      assert.equal(requests, 1);
+      const result = await pullFile(f, dir, { segments: 1 });
+      assert.equal(result.resumedFrom, had);
+      assert.deepEqual(seen.ranges, [`bytes=${had}-`]);
+      assert.deepEqual(fs.readFileSync(result.path), BODY);
+    } finally { srv.close(); fs.rmSync(dir, { recursive: true, force: true }); }
+  });
+}
+
+test("pull: a single connection keeps completed ranges until the first replacement byte", async () => {
+  const { srv, base, seen } = await server();
+  const dir = tmp();
+  try {
+    const f = { name: "Fake-Q8.gguf", url: base + "/Fake-Q8.gguf", bytes: BODY.length };
+    const part = path.join(dir, f.name + ".part"), half = BODY.length / 2;
+    const data = Buffer.from(BODY).fill(0, 1024, half);
+    const marker = JSON.stringify({ total: f.bytes, base: 0, segs: [
+      { start: 0, end: half, done: 1024 }, { start: half, end: f.bytes, done: half },
+    ] });
+    fs.writeFileSync(part, data);
+    fs.writeFileSync(part + ".json", marker);
+    await assert.rejects(pullFile(f, dir, { segments: 1, fetch: async () => new Response("") }),
+      (e) => e.type === "short");
+    assert.deepEqual(fs.readFileSync(part), data);
+    assert.equal(fs.readFileSync(part + ".json", "utf8"), marker);
+    const r = await pullFile(f, dir, { segments: 1 });
+    assert.deepEqual(seen.ranges, ["bytes=1024-"]);
+    assert.deepEqual(fs.readFileSync(r.path), BODY);
+    assert.ok(!fs.existsSync(part + ".json"));
+  } finally { srv.close(); fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
 test("pull: a server that ignores ranges still works (one connection), and a wrong size is caught in ranges too", async () => {
   const srv = http.createServer((req, res) => { res.writeHead(200, { "content-length": BODY.length }); res.end(BODY); });
   await new Promise((r) => srv.listen(0, "127.0.0.1", r));

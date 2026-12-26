@@ -150,29 +150,55 @@ export async function pullFile(f, dir, { fetch = globalThis.fetch, signal, onPro
   const have = size(dest);
   if (have != null && (!f.bytes || have === f.bytes)) return { path: dest, bytes: have, skipped: true, resumedFrom: 0 };
   if (have != null) fs.rmSync(dest, { force: true });   // a wrong size under the final name: fetch it again
-  if (f.bytes && segments > 1 && f.bytes >= minSegmentedBytes) {
+  const segmented = f.bytes && segments > 1 && f.bytes >= minSegmentedBytes;
+  if (segmented) {
     const r = await pullSegmented(f, part, { fetch, signal, onProgress, segments });
     if (r) return finishPart(f, part, dest, r.from, { onVerify });
+    if (signal?.aborted) throw new PullError("stopped", "aborted");
   }
-  fs.rmSync(part + ".json", { force: true });
-  let from = size(part) || 0;
+  // Keep a preallocated .part and its ranges until the replacement body starts.
+  const partial = size(part) || 0;
+  if (!partial) fs.rmSync(part + ".json", { force: true });
+  let restart = partial > 0 && fs.existsSync(part + ".json");
+  let from = restart ? 0 : partial;
+  if (restart && !segmented) {
+    // A single connection can resume up to the first gap. If the server just
+    // ignored our segmented ranges, skip this probe and request the whole file.
+    let meta;
+    try { meta = JSON.parse(fs.readFileSync(part + ".json", "utf8")); } catch {}
+    if (validSegMeta(meta, f.bytes) && meta.total === partial) {
+      const gap = meta.segs.find((g) => g.start + g.done < g.end);
+      from = gap ? gap.start + gap.done : partial;
+    }
+  }
   if (f.bytes && from > f.bytes) { fs.rmSync(part, { force: true }); from = 0; }
   let res = await fetchOrThrow(fetch, f.url, { headers: from ? { range: `bytes=${from}-` } : {}, signal, redirect: "follow" }, f.name, signal);
   if (res.status === 416 && from) {
     // the .part may be whole already (Ctrl-C right after the last byte): the server says how big the file is
     const total = totalOf(res, null) ?? f.bytes;
     try { await res.body?.cancel(); } catch {}
-    if (total != null && from === total) res = null;
-    else { fs.rmSync(part, { force: true }); from = 0; res = await fetchOrThrow(fetch, f.url, { signal, redirect: "follow" }, f.name, signal); }
+    if (signal?.aborted) throw new PullError("stopped", "aborted");
+    if (from === total && from === partial) {
+      if (restart) resetPartial(part, from);
+      res = null;
+    } else {
+      restart = true;
+      from = 0;
+      res = await fetchOrThrow(fetch, f.url, { signal, redirect: "follow" }, f.name, signal);
+    }
   }
   let total = f.bytes || null;
   if (res) {
+    if (signal?.aborted) {
+      try { await res.body?.cancel(); } catch {}
+      throw new PullError("stopped", "aborted");
+    }
     if (!res.ok) {
       try { await res.body?.cancel(); } catch {}
       throw new PullError(`${f.name}: the server answered ${res.status}${res.statusText ? ` ${res.statusText}` : ""}`, "http");
     }
-    // 200 to a range request: the server sends the whole file, so start over
-    if (from && res.status !== 206) { fs.rmSync(part, { force: true }); from = 0; }
+    // A 200 replaces the prefix, but only once the first new bytes arrive.
+    if (from && res.status !== 206) { restart = true; from = 0; }
     if (from && res.status === 206) {
       const start = rangeStartOf(res);
       if (start != null && start !== from) {
@@ -186,9 +212,12 @@ export async function pullFile(f, dir, { fetch = globalThis.fetch, signal, onPro
       throw Object.assign(new PullError(`${f.name}: the server's file is ${said} bytes, not the ${f.bytes} this pooled expects (a different file?)`, "size"), { said });
     }
     total = total || said;
-    const out = fs.createWriteStream(part, { flags: from ? "a" : "w" });
-    let writeErr = null;
-    out.on("error", (err) => { writeErr ||= err; });
+    let out = null, writeErr = null;
+    const openOut = () => {
+      out = fs.createWriteStream(part, { flags: from ? "a" : "w" });
+      out.on("error", (err) => { writeErr ||= err; });
+    };
+    if (!restart) openOut();
     const waitDrain = () => new Promise((resolve, reject) => {
       if (writeErr) { reject(writeErr); return; }
       if (out.destroyed || out.closed) { resolve(); return; }
@@ -206,7 +235,7 @@ export async function pullFile(f, dir, { fetch = globalThis.fetch, signal, onPro
       out.once("close", onClose);
     });
     const closeOut = (abort = false) => new Promise((resolve, reject) => {
-      if (out.destroyed || out.closed || out.writableFinished) {
+      if (!out || out.destroyed || out.closed || out.writableFinished) {
         if (!abort && writeErr) reject(writeErr); else resolve();
         return;
       }
@@ -227,15 +256,22 @@ export async function pullFile(f, dir, { fetch = globalThis.fetch, signal, onPro
     });
     let done = from;
     const resumedFrom = from;
-    onProgress({ name: f.name, done, total, resumed: resumedFrom });
+    if (out) onProgress({ name: f.name, done, total, resumed: resumedFrom });
     try {
       for await (const chunk of res.body) {
+        if (!out) {
+          if (!chunk.length) continue;
+          if (signal?.aborted) throw new PullError("stopped", "aborted");
+          resetPartial(part, from);
+          openOut();
+        }
         if (writeErr) throw writeErr;
         if (!out.write(chunk)) await waitDrain();
         done += chunk.length;
         if (total && done > total) throw new PullError(`${f.name}: got more than the ${total} bytes expected`, "size");
         onProgress({ name: f.name, done, total, resumed: resumedFrom });
       }
+      if (!out) throw new PullError(`${f.name}: the download stopped before the first byte (run it again to resume)`, "short");
       await closeOut();
     } catch (e) {
       try { await res.body?.cancel(); } catch {}
@@ -247,6 +283,15 @@ export async function pullFile(f, dir, { fetch = globalThis.fetch, signal, onPro
     }
   }
   return finishPart(f, part, dest, from, { total, onVerify });
+}
+
+// Shorten or remove the preallocated file first. Without its marker the full length looks complete.
+function resetPartial(part, from = 0) {
+  try {
+    if (!from) fs.rmSync(part, { force: true });
+    else if (from !== size(part)) fs.truncateSync(part, from);
+    fs.rmSync(part + ".json", { force: true });
+  } catch (e) { throw Object.assign(new PullError(e.message, "io"), { code: e.code }); }
 }
 
 // Several ranges at once into a .part of the file's full size, with <file>.part.json beside it saying
@@ -322,13 +367,13 @@ async function pullSegmented(f, part, { fetch, signal, onProgress, segments }) {
     await fh.close();
     fh = null;
     save();
-    if (noRanges) { fs.rmSync(metaPath, { force: true }); fs.rmSync(part, { force: true }); return null; }
+    if (noRanges) return null;
     // the range that failed first, not the others it stopped (AbortError)
     const bad = rs.find((r) => r.status === "rejected" && r.reason?.name !== "AbortError")?.reason
       || rs.find((r) => r.status === "rejected")?.reason;
     if (bad) {
       if (signal?.aborted) throw new PullError("stopped", "aborted");
-      if (bad.type === "size") { fs.rmSync(metaPath, { force: true }); fs.rmSync(part, { force: true }); }
+      if (bad.type === "size") resetPartial(part);
       if (bad instanceof PullError) throw bad;
       if (bad.name === "AbortError") throw new PullError(`${f.name}: stopped`, "network");
       throw new PullError(`${f.name}: ${bad.message}`, "network");
