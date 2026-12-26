@@ -7,7 +7,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { createHash, randomBytes } from "node:crypto";
-import { pullModel, pullFile, modelState, listModels, removeModel, modelsDir, resolveModel, progressLine, progressPlain, rateMeter, fmtBytes, modelFiles } from "../lib/cache.js";
+import { pullModel, pullFile, modelState, listModels, removeModel, modelsDir, resolveModel, progressLine, progressPlain, rateMeter, fmtBytes, modelFiles, tryPullLock, pullLock, pullLockPath, PullError } from "../lib/cache.js";
 import { parseLendArgs } from "../lib/lend.js";
 import { openModel } from "../../packages/room-node/source.js";
 
@@ -160,6 +160,96 @@ test("pull: a big file comes in several ranges at once, resumes each after an ab
     await pullModel("fake-1b", { dir, MODELS, FILES, ...seg });
     assert.deepEqual(fs.readFileSync(gguf), BODY);
     assert.ok(seen.ranges.some((r) => r.startsWith("bytes=1000000-")), "starts after the bytes it had");
+  } finally { srv.close(); fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("pull: an empty 200 to a single range request keeps the existing prefix", async () => {
+  const { srv, base } = await server();
+  const dir = tmp();
+  try {
+    const f = { name: "Fake-Q8.gguf", url: base + "/Fake-Q8.gguf", bytes: BODY.length, sha256: SHA };
+    const dest = path.join(dir, f.name);
+    fs.writeFileSync(dest + ".part", BODY.subarray(0, 1024));
+    await assert.rejects(pullFile(f, dir, { segments: 1, fetch: async (_, opts) => {
+      assert.equal(opts.headers.range, "bytes=1024-");
+      return new Response("");
+    } }), (e) => e.type === "short");
+    const retried = await pullFile(f, dir, { segments: 1 });
+    assert.equal(retried.resumedFrom, 1024);
+    assert.deepEqual(fs.readFileSync(dest), BODY);
+  } finally { srv.close(); fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+for (const [failure, retry] of [["aborted", 2], ["empty", 2], ["aborted", 1]]) {
+  test(`pull: ${failure} fallback after ignored ranges, then a ${retry === 1 ? "single-connection" : "segmented"} retry`, async () => {
+    const { srv, base } = await server();
+    const dir = tmp();
+    try {
+      const f = { name: "Fake-Q8.gguf", url: `${base}/Fake-Q8.gguf`, bytes: BODY.length, sha256: SHA };
+      const dest = path.join(dir, f.name), ac = new AbortController();
+      const seg = { segments: 2, minSegmentedBytes: 0 };
+      fs.writeFileSync(dest + ".part", BODY.subarray(0, 1024));
+      await assert.rejects(pullFile(f, dir, { ...seg, signal: ac.signal, fetch: async (_, opts) => {
+        if (opts.headers?.range) return new Response(null, { status: 200 });
+        if (failure === "empty") return new Response("");
+        ac.abort();
+        throw ac.signal.reason;
+      } }), (e) => e.type === (failure === "empty" ? "short" : "aborted"));
+      assert.ok(fs.existsSync(dest + ".part.json"));
+      const r = await pullFile(f, dir, { ...seg, segments: retry });
+      assert.equal(r.resumedFrom, 1024);
+      assert.deepEqual(fs.readFileSync(dest), BODY);
+    } finally { srv.close(); fs.rmSync(dir, { recursive: true, force: true }); }
+  });
+}
+
+for (const [segments, status] of [[1, 200], [1, 416], [4, 200]]) {
+  test(`pull: stopping at HTTP ${status} fallback keeps the prefix (segments=${segments})`, async () => {
+    const { srv, base, seen } = await server();
+    const dir = tmp(), ac = new AbortController();
+    try {
+      const f = { name: "Fake-Q8.gguf", url: base + "/Fake-Q8.gguf", bytes: BODY.length, sha256: SHA };
+      const part = path.join(dir, f.name + ".part"), had = BODY.length - 1024;
+      fs.writeFileSync(part, BODY.subarray(0, had)); // one remaining range
+      let requests = 0;
+      const fetch = async () => {
+        requests++;
+        if (ac.signal.aborted) throw ac.signal.reason;
+        if (segments === 1 && status === 200) { ac.abort(); return new Response(BODY); }
+        // The 416 and segmented paths cancel the response before retrying.
+        return new Response(new ReadableStream({ cancel() { ac.abort(); } }), { status });
+      };
+      await assert.rejects(pullFile(f, dir, { segments, minSegmentedBytes: 0, fetch, signal: ac.signal }),
+        (e) => e.type === "aborted");
+      assert.equal(requests, 1);
+      const result = await pullFile(f, dir, { segments: 1 });
+      assert.equal(result.resumedFrom, had);
+      assert.deepEqual(seen.ranges, [`bytes=${had}-`]);
+      assert.deepEqual(fs.readFileSync(result.path), BODY);
+    } finally { srv.close(); fs.rmSync(dir, { recursive: true, force: true }); }
+  });
+}
+
+test("pull: a single connection keeps completed ranges until the first replacement byte", async () => {
+  const { srv, base, seen } = await server();
+  const dir = tmp();
+  try {
+    const f = { name: "Fake-Q8.gguf", url: base + "/Fake-Q8.gguf", bytes: BODY.length };
+    const part = path.join(dir, f.name + ".part"), half = BODY.length / 2;
+    const data = Buffer.from(BODY).fill(0, 1024, half);
+    const marker = JSON.stringify({ total: f.bytes, base: 0, segs: [
+      { start: 0, end: half, done: 1024 }, { start: half, end: f.bytes, done: half },
+    ] });
+    fs.writeFileSync(part, data);
+    fs.writeFileSync(part + ".json", marker);
+    await assert.rejects(pullFile(f, dir, { segments: 1, fetch: async () => new Response("") }),
+      (e) => e.type === "short");
+    assert.deepEqual(fs.readFileSync(part), data);
+    assert.equal(fs.readFileSync(part + ".json", "utf8"), marker);
+    const r = await pullFile(f, dir, { segments: 1 });
+    assert.deepEqual(seen.ranges, ["bytes=1024-"]);
+    assert.deepEqual(fs.readFileSync(r.path), BODY);
+    assert.ok(!fs.existsSync(part + ".json"));
   } finally { srv.close(); fs.rmSync(dir, { recursive: true, force: true }); }
 });
 
@@ -330,4 +420,289 @@ test("one writer per model: .pull.lock, taken over only when its process is gone
   await assert.rejects(pullLock(dir, "qwen3-1.7b", { pollMs: 20, signal: ac.signal, pid: 5 }), /stopped/);
   keep();
   fs2.rmSync(dir, { recursive: true, force: true });
+});
+
+test("tryPullLock: a new writer may still be filling in the lock", () => {
+  const dir = tmp();
+  const p = pullLockPath(dir, "tiny");
+  fs.mkdirSync(path.dirname(p), { recursive: true });
+  try {
+    // A second process reaches the lock between open("wx") and the first write.
+    const fd = fs.openSync(p, "wx");
+    try {
+      assert.equal(tryPullLock(dir, "tiny"), null);
+      fs.writeFileSync(fd, JSON.stringify({ pid: process.pid, host: os.hostname(), at: new Date().toISOString() }));
+    } finally { fs.closeSync(fd); }
+    assert.equal(tryPullLock(dir, "tiny"), null);
+    // A process that died before writing cannot leave the model locked forever.
+    fs.writeFileSync(p, "");
+    const old = new Date(Date.now() - 3600e3);
+    fs.utimesSync(p, old, old);
+    const release = tryPullLock(dir, "tiny");
+    assert.ok(release);
+    release();
+    assert.deepEqual(fs.readdirSync(path.dirname(p)), []);
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("tryPullLock: two callers racing to replace a dead holder get one writer", () => {
+  const dir = tmp();
+  const p = pullLockPath(dir, "tiny");
+  fs.mkdirSync(path.dirname(p), { recursive: true });
+  fs.writeFileSync(p, JSON.stringify({ pid: process.pid + 1, host: os.hostname(), at: new Date().toISOString() }));
+  const remove = fs.rmSync;
+  let other = null, raced = false;
+  const opts = { isAlive: (pid) => pid === process.pid };
+  try {
+    fs.rmSync = (file, ...args) => {
+      if (file === p && !raced) {
+        // Another caller arrives after the last stale check, just before unlink.
+        raced = true;
+        other = tryPullLock(dir, "tiny", opts);
+      }
+      return remove(file, ...args);
+    };
+    const release = tryPullLock(dir, "tiny", opts);
+    assert.ok(raced);
+    assert.equal([release, other].filter(Boolean).length, 1);
+    assert.equal(tryPullLock(dir, "tiny", opts), null);
+    (release || other)();
+    assert.deepEqual(fs.readdirSync(path.dirname(p)), []);
+  } finally { fs.rmSync = remove; fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("tryPullLock: a busy setup marker must not block the next pull after release", () => {
+  const dir = tmp();
+  const guard = pullLockPath(dir, "tiny") + ".takeover";
+  const unlink = fs.unlinkSync;
+  let busy = false;
+  try {
+    fs.unlinkSync = (file, ...args) => {
+      if (!busy && typeof file === "string" && path.dirname(file) === guard) {
+        busy = true;
+        throw Object.assign(new Error("busy"), { code: "EBUSY" });
+      }
+      return unlink(file, ...args);
+    };
+    const first = tryPullLock(dir, "tiny");
+    assert.ok(first);
+    first();
+    assert.ok(busy);
+    const next = tryPullLock(dir, "tiny");
+    assert.ok(next);
+    next();
+    assert.deepEqual(fs.readdirSync(path.dirname(guard)), []);
+  } finally { fs.unlinkSync = unlink; fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("tryPullLock: a crashed takeover stops blocking a dead holder", () => {
+  const dir = tmp();
+  try {
+    const p = pullLockPath(dir, "tiny");
+    const takeover = p + ".takeover";
+    const marker = path.join(takeover, ".pull.lock.takeover-ABC123");
+    fs.mkdirSync(takeover, { recursive: true });
+    fs.writeFileSync(p, JSON.stringify({ pid: process.pid + 1, host: os.hostname() }));
+    const opts = { isAlive: () => false };
+    const old = new Date(Date.now() - 3600e3);
+    fs.writeFileSync(marker, JSON.stringify({ host: os.hostname(), pid: process.pid, at: old.toISOString() }));
+    fs.utimesSync(marker, old, old);
+    assert.equal(tryPullLock(dir, "tiny", opts), null);
+    fs.writeFileSync(marker, JSON.stringify({ host: os.hostname(), pid: -1, at: new Date().toISOString() }));
+    const release = tryPullLock(dir, "tiny", opts);
+    assert.ok(release);
+    release();
+    assert.deepEqual(fs.readdirSync(path.dirname(p)), []);
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("pullLock: rejects pre-aborted signals without locking and aborts promptly during pollMs", async () => {
+  const dir = tmp();
+  try {
+    const pre = new AbortController();
+    pre.abort();
+    await assert.rejects(pullLock(dir, "qwen3-1.7b", { signal: pre.signal }), (e) => e instanceof PullError && e.type === "aborted");
+    assert.ok(!fs.existsSync(pullLockPath(dir, "qwen3-1.7b")), "pre-aborted pullLock must not create .pull.lock");
+
+    const keep = tryPullLock(dir, "qwen3-1.7b");
+    assert.ok(keep);
+    const ac = new AbortController();
+    setTimeout(() => { ac.abort(); keep(); }, 25);
+    const t0 = Date.now();
+    await assert.rejects(
+      pullLock(dir, "qwen3-1.7b", { pollMs: 1200, signal: ac.signal, pid: 5 }),
+      (e) => e instanceof PullError && e.type === "aborted",
+    );
+    const elapsed = Date.now() - t0;
+    assert.ok(elapsed < 400, `pullLock waited ${elapsed}ms instead of aborting promptly`);
+    assert.ok(!fs.existsSync(pullLockPath(dir, "qwen3-1.7b")), "aborted pullLock must not acquire lock after release");
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("tryPullLock: malformed foreign timestamp is stale and stale release does not delete another host's same-PID lock", () => {
+  const dir = tmp();
+  try {
+    const lp = pullLockPath(dir, "qwen3-1.7b");
+    fs.mkdirSync(path.dirname(lp), { recursive: true });
+    // unparseable foreign timestamp must not deadlock forever
+    fs.writeFileSync(lp, JSON.stringify({ pid: 1, host: "other-machine", at: "not-a-date" }));
+    const rel = tryPullLock(dir, "qwen3-1.7b", { hostname: "host-a", isAlive: () => false });
+    assert.ok(rel, "foreign lock with malformed timestamp should be treated as stale");
+    rel();
+
+    // shared folder: host-a (PID 1) expires, host-b (also PID 1) takes over; stale host-a release must keep host-b's lock
+    const relA = tryPullLock(dir, "qwen3-1.7b", { pid: 1, hostname: "host-a" });
+    assert.ok(relA);
+    fs.writeFileSync(lp, JSON.stringify({ pid: 1, host: "host-a", at: new Date(Date.now() - 2 * 864e5).toISOString() }));
+    const relB = tryPullLock(dir, "qwen3-1.7b", { pid: 1, hostname: "host-b" });
+    assert.ok(relB, "host-b takes over expired host-a lock");
+    relA();
+    assert.ok(fs.existsSync(lp), "stale release from host-a must not delete host-b's active lock");
+    assert.equal(JSON.parse(fs.readFileSync(lp, "utf8")).host, "host-b");
+    relB();
+    assert.ok(!fs.existsSync(lp));
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("pullFile: wraps fetch aborts/network errors, rejects mismatched 206 start, and handles WriteStream open errors cleanly", async () => {
+  const dir = tmp();
+  try {
+    const f = { name: "Tiny.gguf", url: "https://example.invalid/Tiny.gguf", bytes: 1000, main: true };
+    const part = path.join(dir, "Tiny.gguf.part");
+    fs.writeFileSync(part + ".json", '{"keep":true}');
+
+    // already-aborted signal must not wipe existing .part.json
+    const pre = new AbortController();
+    pre.abort();
+    await assert.rejects(pullFile(f, dir, { segments: 1, signal: pre.signal, fetch: async () => { throw new Error("should not fetch"); } }),
+      (e) => e instanceof PullError && e.type === "aborted");
+    assert.ok(fs.existsSync(part + ".json"), "pre-aborted pullFile preserves .part.json");
+
+    // single-connection fetch AbortError and network error normalize to PullError
+    await assert.rejects(
+      pullFile(f, dir, { segments: 1, fetch: async () => { throw Object.assign(new Error("The operation was aborted"), { name: "AbortError" }); } }),
+      (e) => e instanceof PullError && e.type === "aborted",
+    );
+    await assert.rejects(
+      pullFile(f, dir, { segments: 1, fetch: async () => { throw new TypeError("fetch failed"); } }),
+      (e) => e instanceof PullError && e.type === "network",
+    );
+
+    // single-connection resume with mismatched 206 Content-Range start offset must reject without corrupting .part
+    fs.writeFileSync(part, Buffer.alloc(400, 0xaa));
+    let cancelled = false;
+    await assert.rejects(
+      pullFile(f, dir, {
+        segments: 1,
+        fetch: async () => ({
+          ok: true,
+          status: 206,
+          headers: new Headers({ "content-range": "bytes 0-999/1000", "content-length": "1000" }),
+          body: { cancel: async () => { cancelled = true; }, async *[Symbol.asyncIterator]() { yield Buffer.alloc(1000); } },
+        }),
+      }),
+      (e) => e instanceof PullError && e.type === "http",
+    );
+    assert.equal(cancelled, true);
+    assert.equal(fs.statSync(part).size, 400, "existing .part bytes untouched on mismatched 206 start");
+    fs.rmSync(part, { force: true });
+
+    // disk WriteStream error (part path is a directory -> EISDIR) rejects cleanly instead of crashing or hanging
+    fs.mkdirSync(part);
+    await assert.rejects(
+      pullFile({ name: "Tiny.gguf", url: "https://example.invalid/Tiny.gguf", bytes: 4, main: true }, dir, {
+        segments: 1,
+        fetch: async () => ({
+          ok: true,
+          status: 200,
+          headers: new Headers({ "content-length": "4" }),
+          body: { cancel: async () => {}, async *[Symbol.asyncIterator]() { yield Buffer.from("GGUF"); } },
+        }),
+      }),
+      (e) => e instanceof PullError && e.type === "io",
+    );
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("pullSegmented & modelState: recovers from corrupt .part.json, rejects wrong 206 start, and loops short fh.write", async () => {
+  const { srv, base } = await server();
+  const dir = tmp();
+  try {
+    const MODELS = fakeModels(base), FILES = { "fake-1b": { bytes: BODY.length, sha256: SHA } };
+    const folder = path.join(dir, "fake-1b");
+    const gguf = path.join(folder, "Fake-Q8.gguf");
+    const part = gguf + ".part";
+    fs.mkdirSync(folder, { recursive: true });
+
+    // corrupt .part.json with non-numeric done and empty segs: modelState must report 0 (never NaN) and pullFile recovers
+    fs.writeFileSync(part, Buffer.alloc(BODY.length));
+    fs.writeFileSync(part + ".json", JSON.stringify({ total: BODY.length, base: 0, segs: [{ start: 0, end: BODY.length, done: "bad" }] }));
+    assert.equal(modelState(dir, "fake-1b", MODELS, FILES).partBytes, 0);
+    fs.writeFileSync(part + ".json", JSON.stringify({ total: BODY.length, base: 0, segs: [] }));
+    assert.equal(modelState(dir, "fake-1b", MODELS, FILES).partBytes, 0);
+    const r = await pullModel("fake-1b", { dir, MODELS, FILES, segments: 4, minSegmentedBytes: 0 });
+    assert.equal(r.skipped, false);
+    assert.deepEqual(fs.readFileSync(gguf), BODY);
+    assert.ok(!fs.existsSync(part + ".json"));
+
+    // segmented 206 with mismatched Content-Range start offset rejects instead of corrupting .part
+    const dir2 = tmp();
+    try {
+      const segSize = 512 * 1024;
+      const f2 = { name: "Seg.gguf", url: "https://example.invalid/Seg.gguf", bytes: segSize, main: true };
+      await assert.rejects(
+        pullFile(f2, dir2, {
+          segments: 2,
+          minSegmentedBytes: 0,
+          fetch: async (_url, { headers }) => {
+            const m = /^bytes=(\d+)-(\d+)$/.exec(headers.range);
+            const a = +m[1], b = +m[2];
+            const badStart = 0; // second range (a = 262144) receives wrong start 0
+            const len = b - a + 1;
+            return {
+              ok: true,
+              status: 206,
+              headers: new Headers({ "content-range": `bytes ${badStart}-${badStart + len - 1}/${segSize}`, "content-length": String(len) }),
+              body: { cancel: async () => {}, async *[Symbol.asyncIterator]() { yield Buffer.alloc(len, 1); } },
+            };
+          },
+        }),
+        (e) => e instanceof PullError && e.type === "http",
+      );
+    } finally { fs.rmSync(dir2, { recursive: true, force: true }); }
+
+    // short fh.write (partial bytesWritten per call) still writes every byte cleanly without zero holes
+    const dir3 = tmp();
+    const origOpen = fs.promises.open;
+    try {
+      const small = Buffer.concat([Buffer.from("GGUF"), randomBytes(4092)]);
+      const smallSha = createHash("sha256").update(small).digest("hex");
+      fs.promises.open = async (...args) => {
+        const fh = await origOpen(...args);
+        const origWrite = fh.write.bind(fh);
+        fh.write = async (buf, offset, length, position) => origWrite(buf, offset, Math.min(length, 512), position);
+        return fh;
+      };
+      const f3 = { name: "ShortWrite.gguf", url: "https://example.invalid/ShortWrite.gguf", bytes: small.length, sha256: smallSha, main: true };
+      const r3 = await pullFile(f3, dir3, {
+        segments: 2,
+        minSegmentedBytes: 0,
+        fetch: async (_url, { headers }) => {
+          const m = /^bytes=(\d+)-(\d+)$/.exec(headers.range);
+          const a = +m[1], b = +m[2];
+          const slice = small.subarray(a, b + 1);
+          return {
+            ok: true,
+            status: 206,
+            headers: new Headers({ "content-range": `bytes ${a}-${b}/${small.length}`, "content-length": String(slice.length) }),
+            body: { cancel: async () => {}, async *[Symbol.asyncIterator]() { yield slice; } },
+          };
+        },
+      });
+      assert.deepEqual(fs.readFileSync(r3.path), small);
+    } finally {
+      fs.promises.open = origOpen;
+      fs.rmSync(dir3, { recursive: true, force: true });
+    }
+  } finally { srv.close(); fs.rmSync(dir, { recursive: true, force: true }); }
 });
