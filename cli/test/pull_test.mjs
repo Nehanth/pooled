@@ -67,6 +67,55 @@ test("pull: the model's files land in <dir>/<model>, with progress; a second pul
   } finally { srv.close(); fs.rmSync(dir, { recursive: true, force: true }); }
 });
 
+test("pull: an empty response cannot install a model file of unknown size", async () => {
+  const dir = tmp();
+  try {
+    const MODELS = fakeModels("https://example.invalid");
+    for (const headers of [{ "content-length": "0" }, {}]) {
+      await assert.rejects(pullModel("fake-1b", { dir, MODELS, fetch: async () => new Response("", { headers }) }),
+        (e) => e.type === "short");
+      assert.ok(!fs.existsSync(path.join(dir, "fake-1b", "config.json")));
+    }
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("pull: an empty cached side file is missing and only that file is retried", async () => {
+  const dir = tmp(), MODELS = fakeModels("https://example.invalid"), d = path.join(dir, "fake-1b");
+  try {
+    fs.mkdirSync(d);
+    fs.writeFileSync(path.join(d, "Fake-Q8.gguf"), "GGUF");
+    fs.writeFileSync(path.join(d, "config.json"), "{}");
+    fs.writeFileSync(path.join(d, "tokenizer.json"), "");
+    assert.equal(modelState(dir, "fake-1b", MODELS).pulled, false);
+    const urls = [];
+    const result = await pullModel("fake-1b", { dir, MODELS, fetch: async (url) => {
+      urls.push(url);
+      return new Response("{}");
+    } });
+    assert.deepEqual(urls, [MODELS["fake-1b"].tok]);
+    assert.equal(result.skipped, false);
+    assert.equal(modelState(dir, "fake-1b", MODELS).pulled, true);
+    assert.equal(fs.readFileSync(path.join(d, "tokenizer.json"), "utf8"), "{}");
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("pull: an empty 206 cannot turn an unfinished side file into a complete one", async () => {
+  const dir = tmp(), f = { name: "config.json", url: "https://example.invalid/config.json" };
+  const part = path.join(dir, f.name + ".part");
+  try {
+    fs.writeFileSync(part, '{"v":');
+    await assert.rejects(pullFile(f, dir, { fetch: async () => new Response("", {
+      status: 206, headers: { "content-range": "bytes 5-6/*" },
+    }) }), (e) => e.type === "short");
+    assert.equal(fs.readFileSync(part, "utf8"), '{"v":');
+    const result = await pullFile(f, dir, { fetch: async (_url, opts) => {
+      assert.equal(opts.headers.range, "bytes=5-");
+      return new Response("1}", { status: 206, headers: { "content-range": "bytes 5-6/7" } });
+    } });
+    assert.equal(fs.readFileSync(result.path, "utf8"), '{"v":1}');
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
 test("pull: an abort leaves a .part, and the next pull resumes it with a Range request", async () => {
   const { srv, seen, base } = await server();
   const dir = tmp();

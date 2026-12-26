@@ -74,7 +74,7 @@ export function modelState(dir, key, MODELS, FILES = {}, local = null) {
   for (const f of files) {
     const p = f.main ? mainPath : path.join(folder, f.name);
     const s = size(p);
-    if (s != null && (!f.bytes || s === f.bytes)) { bytes += s; if (f.main) main = p; }
+    if (s > 0 && (!f.bytes || s === f.bytes)) { bytes += s; if (f.main) main = p; }
     else { pulled = false; partBytes += partDone(p + ".part"); }
   }
   return { pulled, bytes, partBytes, main };
@@ -148,7 +148,7 @@ export async function pullFile(f, dir, { fetch = globalThis.fetch, signal, onPro
   fs.mkdirSync(dir, { recursive: true });
   const dest = path.join(dir, f.name), part = dest + ".part";
   const have = size(dest);
-  if (have != null && (!f.bytes || have === f.bytes)) return { path: dest, bytes: have, skipped: true, resumedFrom: 0 };
+  if (have > 0 && (!f.bytes || have === f.bytes)) return { path: dest, bytes: have, skipped: true, resumedFrom: 0 };
   if (have != null) fs.rmSync(dest, { force: true });   // a wrong size under the final name: fetch it again
   const segmented = f.bytes && segments > 1 && f.bytes >= minSegmentedBytes;
   if (segmented) {
@@ -271,7 +271,8 @@ export async function pullFile(f, dir, { fetch = globalThis.fetch, signal, onPro
         if (total && done > total) throw new PullError(`${f.name}: got more than the ${total} bytes expected`, "size");
         onProgress({ name: f.name, done, total, resumed: resumedFrom });
       }
-      if (!out) throw new PullError(`${f.name}: the download stopped before the first byte (run it again to resume)`, "short");
+      // A 200 or 206 with no data cannot complete a side file with no pinned size.
+      if (!out || done === resumedFrom) throw new PullError(`${f.name}: the download stopped before the first byte (run it again to resume)`, "short");
       await closeOut();
     } catch (e) {
       try { await res.body?.cancel(); } catch {}
