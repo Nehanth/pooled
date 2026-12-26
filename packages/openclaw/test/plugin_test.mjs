@@ -13,9 +13,10 @@ import { providerConfig, applyToConfig, setupFromEnv, modelRef, PROVIDER, newCod
 import { validateApiAsk, apiPrompt2, TurnCache, EncodeCache } from "../../../room/api.js";
 import { templateProfile } from "../../../room/conversation.js";
 import { makeTokenizer } from "../../../engine/tokenizer.js";
-import { setStateDir } from "../src/state.js";
+import { setStateDir, stateDir } from "../src/state.js";
 
-setStateDir(fs.mkdtempSync(path.join(os.tmpdir(), "pooled-oc-test-")));   // never the real ~/.openclaw
+const state = fs.mkdtempSync(path.join(os.tmpdir(), "pooled-oc-test-"));
+test.after(() => fs.rmSync(state, { recursive: true, force: true }));
 
 const FX = JSON.parse(fs.readFileSync(new URL("fixtures/openclaw-tools.json", import.meta.url), "utf8"));
 const HOST2 = { api: 2, ctx: 65536 };
@@ -135,14 +136,40 @@ function scriptedRoom({ hosting = true, hostMeta = HOST2, script }) {
   const bridge = { ready: true, kicked: null, hostMeta, ask: (rid, body, h) => { handler(rid, body, h); return true; }, stop() {} };
   return { node, bridge, asks };
 }
+// Restore the room and state directory at the end of the current test, even after an assertion fails.
+const ROOM = Symbol.for("pooled.openclaw.room");
+function isolateRoom() {
+  const previous = globalThis[ROOM];
+  const dir = stateDir({ OPENCLAW_STATE_DIR: state });   // state if no explicit directory was set
+  test.after(() => {
+    if (previous === undefined) delete globalThis[ROOM];
+    else globalThis[ROOM] = previous;
+    setStateDir(dir === state ? null : dir);
+  });
+  setStateDir(state);
+  delete globalThis[ROOM];
+}
 function install(room, cfg) {
+  isolateRoom();
   const s = roomSettings(cfg, {});
-  globalThis[Symbol.for("pooled.openclaw.room")] = { key: keyOf(s), s, ready: Promise.resolve({ s, node: room.node, bridge: room.bridge, code: "TEST", link: "https://pooled.run/r/TEST", P: {} }) };
+  globalThis[ROOM] = { key: keyOf(s), s, ready: Promise.resolve({ s, node: room.node, bridge: room.bridge, code: "TEST", link: "https://pooled.run/r/TEST", P: {} }) };
   return createPooledStream({ getPluginConfig: () => cfg, sdk: fakeSdk() });
 }
 const MODEL = { id: "qwen3-1.7b", provider: "pooled", api: "openai-completions", maxTokens: 4096, reasoning: false };
+// StreamFn reads the room key and onboarding settings synchronously. Match install()'s empty
+// environment without hiding other settings or keeping any overrides removed across an await.
+const roomEnv = ["MODE", "CODE", "LINK", "KEY", "MODEL", "MODELS", "PLEDGE_GB", "SIGNAL",
+  "CTX", "ALLOW_API", "ASK", "NAME", "MIN_DEVICES"].map((k) => "POOLED_" + k);
 async function run(fn, context) {
-  const st = fn(MODEL, context, { maxTokens: 512 });
+  const saved = {};
+  let st;
+  try {
+    for (const k of roomEnv) if (process.env[k] !== undefined) {
+      saved[k] = process.env[k];
+      delete process.env[k];
+    }
+    st = fn(MODEL, context, { maxTokens: 512 });
+  } finally { Object.assign(process.env, saved); }
   const types = []; for await (const ev of st) types.push(ev.type);
   const msg = await st.result();
   return { types, msg };
@@ -253,7 +280,7 @@ test("stream: an older host gets no tools; the chat says why", async () => {
 
 test("stream: OpenClaw's setup check (onboard's live completion) is answered at once, without opening the room", async () => {
   const CHECK = "Reply with the single word OK. Do not use tools.";
-  delete globalThis[Symbol.for("pooled.openclaw.room")];   // no room in this process: the check must not open one
+  isolateRoom();   // no room in this process: the check must not open one
   for (const [cfg, re] of [
     [{ mode: "host", code: "ZBBDY4", model: "qwen3-1.7b", minDevices: 2 }, /^OK\. Pooled room ZBB-DY4 \(Qwen3 1\.7B\) opens when OpenClaw's gateway starts and answers once 2 devices are in: .*\/pooled link/],
     [{ mode: "host", code: "ZBBDY4", model: "qwen3-1.7b", minDevices: 1 }, /answers once the model is loaded/],
@@ -270,7 +297,7 @@ test("stream: OpenClaw's setup check (onboard's live completion) is answered at 
       assert.ok(!r.msg.content[0].text.includes("#k="), "no invite key in the answer");
     }
   }
-  assert.equal(globalThis[Symbol.for("pooled.openclaw.room")], undefined, "no room opened");
+  assert.equal(globalThis[ROOM], undefined, "no room opened");
   // a real chat turn is not the check: tools, more messages, other words
   assert.ok(isSetupCheck({ messages: [{ role: "user", content: CHECK }] }));
   assert.ok(!isSetupCheck({ messages: [{ role: "user", content: CHECK }], tools: TOOLS }));
@@ -400,7 +427,7 @@ test("the 1.7B: the plugin asks the room node for no context (16k, 8k when short
   assert.deepEqual([one(4).fits, one(4).ctx, one(4).fellBack], [true, 8192, true]);
   assert.deepEqual([one(6).fits, one(6).ctx, one(6).fellBack], [true, 16384, false]);
   // onboarding says it before the owner picks
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pooled-oc-ctx-"));
+  const dir = fs.mkdtempSync(path.join(state, "models-"));
   const r4 = modelChoices(dir, 4).rows.find((r) => r.key === "qwen3-1.7b");
   assert.match(r4.hint, /needs about [\d.]+ GB across the room \([\d.]+ GB at 8k\) · 16k context · fits on this machine alone at 8k \(OpenClaw needs 16k\)/);
   assert.match(modelChoices(dir, 8).rows.find((r) => r.key === "qwen3-1.7b").hint, / · fits on this machine alone · /);
