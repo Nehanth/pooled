@@ -482,15 +482,64 @@ export function resolveModel(input, keys) {
 // process is gone (a crash, a kill) is stale; one from another machine (a shared folder) counts for a
 // day. A stale lock is removed only if it is unchanged since it was read: another process may have
 // taken it over meanwhile, and removing its fresh lock would let two writers into one .part.
+const LOCK_SETUP_MS = 30_000;   // a short grace period if a process dies during lock setup
 export const pullLockPath = (dir, key) => path.join(dir, key, ".pull.lock");
 const pidAlive = (pid) => {
   if (!Number.isInteger(pid) || pid <= 0) return false;
   try { process.kill(pid, 0); return true; } catch (e) { return e.code === "EPERM"; }
 };
+// Serialize lock creation and stale removal, including the gap between open("wx") and write.
+// Publish a nonempty directory in one rename. The unique entry prevents a late cleaner
+// from removing a successor, and a paused local writer is still alive regardless of age.
+function claimSetup(dir) {
+  const stage = fs.mkdtempSync(dir + "-");
+  const name = path.basename(stage);
+  let owned = stage;
+  const release = () => {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try { fs.unlinkSync(path.join(owned, name)); break; }
+      catch (e) { if (e.code !== "EBUSY" && e.code !== "EPERM" && e.code !== "EACCES") break; }
+    }
+    try { fs.rmdirSync(owned); } catch {}
+  };
+  try {
+    fs.writeFileSync(path.join(stage, name), JSON.stringify({ pid: process.pid, host: os.hostname(), at: new Date().toISOString() }));
+    if (fs.existsSync(dir)) {
+      const entries = fs.readdirSync(dir);
+      if (entries.length > 1) return null;
+      if (entries.length) {
+        if (!entries[0].startsWith(path.basename(dir) + "-")) return null;
+        const marker = path.join(dir, entries[0]);
+        const owner = JSON.parse(fs.readFileSync(marker, "utf8"));
+        if (owner.host === os.hostname() ? pidAlive(owner.pid) : Date.now() - Date.parse(owner.at) < 864e5) return null;
+        fs.unlinkSync(marker);
+      }
+      fs.rmdirSync(dir);
+    }
+    try { fs.renameSync(stage, dir); }
+    catch (e) {
+      if (e.code !== "EPERM" && e.code !== "EACCES") throw e;
+      if (fs.existsSync(dir)) return null;
+      fs.renameSync(stage, dir);
+    }
+    owned = dir;
+    return release;
+  } catch (e) {
+    if (e.code === "ENOENT" || e.code === "ENOTEMPTY" || e.code === "EEXIST") return null;
+    if ((e.code === "EPERM" || e.code === "EACCES") && fs.existsSync(dir)) return null;
+    throw e;
+  } finally { if (owned === stage) release(); }
+}
 // -> a release() function, or null when another live process holds the lock
 export function tryPullLock(dir, key, { pid = process.pid, isAlive = pidAlive, hostname = os.hostname() } = {}) {
   const p = pullLockPath(dir, key);
   fs.mkdirSync(path.dirname(p), { recursive: true });
+  const release = claimSetup(p + ".takeover");
+  if (!release) return null;
+  try { return createPullLock(p, pid, hostname, isAlive); }
+  finally { release(); }
+}
+function createPullLock(p, pid, hostname, isAlive) {
   for (let i = 0; i < 2; i++) {
     try {
       const payload = JSON.stringify({ pid, host: hostname, at: new Date().toISOString() });
@@ -509,7 +558,15 @@ export function tryPullLock(dir, key, { pid = process.pid, isAlive = pidAlive, h
       const stale = !holder || typeof holder !== "object"
         || (foreign ? (!Number.isFinite(at) || Date.now() - at > 864e5) : !isAlive(holder.pid));
       if (!stale) return null;
-      try { if (fs.readFileSync(p, "utf8") === raw) fs.rmSync(p, { force: true }); } catch {}
+      try {
+        if (fs.readFileSync(p, "utf8") !== raw) continue;
+        // Give older clients a chance to finish writing a newly created lock.
+        if (!raw) {
+          const age = Date.now() - fs.statSync(p).mtimeMs;
+          if (Math.abs(age) < LOCK_SETUP_MS) return null;
+        }
+        fs.rmSync(p, { force: true });
+      } catch {}
     }
   }
   return null;

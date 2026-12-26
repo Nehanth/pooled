@@ -422,6 +422,100 @@ test("one writer per model: .pull.lock, taken over only when its process is gone
   fs2.rmSync(dir, { recursive: true, force: true });
 });
 
+test("tryPullLock: a new writer may still be filling in the lock", () => {
+  const dir = tmp();
+  const p = pullLockPath(dir, "tiny");
+  fs.mkdirSync(path.dirname(p), { recursive: true });
+  try {
+    // A second process reaches the lock between open("wx") and the first write.
+    const fd = fs.openSync(p, "wx");
+    try {
+      assert.equal(tryPullLock(dir, "tiny"), null);
+      fs.writeFileSync(fd, JSON.stringify({ pid: process.pid, host: os.hostname(), at: new Date().toISOString() }));
+    } finally { fs.closeSync(fd); }
+    assert.equal(tryPullLock(dir, "tiny"), null);
+    // A process that died before writing cannot leave the model locked forever.
+    fs.writeFileSync(p, "");
+    const old = new Date(Date.now() - 3600e3);
+    fs.utimesSync(p, old, old);
+    const release = tryPullLock(dir, "tiny");
+    assert.ok(release);
+    release();
+    assert.deepEqual(fs.readdirSync(path.dirname(p)), []);
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("tryPullLock: two callers racing to replace a dead holder get one writer", () => {
+  const dir = tmp();
+  const p = pullLockPath(dir, "tiny");
+  fs.mkdirSync(path.dirname(p), { recursive: true });
+  fs.writeFileSync(p, JSON.stringify({ pid: process.pid + 1, host: os.hostname(), at: new Date().toISOString() }));
+  const remove = fs.rmSync;
+  let other = null, raced = false;
+  const opts = { isAlive: (pid) => pid === process.pid };
+  try {
+    fs.rmSync = (file, ...args) => {
+      if (file === p && !raced) {
+        // Another caller arrives after the last stale check, just before unlink.
+        raced = true;
+        other = tryPullLock(dir, "tiny", opts);
+      }
+      return remove(file, ...args);
+    };
+    const release = tryPullLock(dir, "tiny", opts);
+    assert.ok(raced);
+    assert.equal([release, other].filter(Boolean).length, 1);
+    assert.equal(tryPullLock(dir, "tiny", opts), null);
+    (release || other)();
+    assert.deepEqual(fs.readdirSync(path.dirname(p)), []);
+  } finally { fs.rmSync = remove; fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("tryPullLock: a busy setup marker must not block the next pull after release", () => {
+  const dir = tmp();
+  const guard = pullLockPath(dir, "tiny") + ".takeover";
+  const unlink = fs.unlinkSync;
+  let busy = false;
+  try {
+    fs.unlinkSync = (file, ...args) => {
+      if (!busy && typeof file === "string" && path.dirname(file) === guard) {
+        busy = true;
+        throw Object.assign(new Error("busy"), { code: "EBUSY" });
+      }
+      return unlink(file, ...args);
+    };
+    const first = tryPullLock(dir, "tiny");
+    assert.ok(first);
+    first();
+    assert.ok(busy);
+    const next = tryPullLock(dir, "tiny");
+    assert.ok(next);
+    next();
+    assert.deepEqual(fs.readdirSync(path.dirname(guard)), []);
+  } finally { fs.unlinkSync = unlink; fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("tryPullLock: a crashed takeover stops blocking a dead holder", () => {
+  const dir = tmp();
+  try {
+    const p = pullLockPath(dir, "tiny");
+    const takeover = p + ".takeover";
+    const marker = path.join(takeover, ".pull.lock.takeover-ABC123");
+    fs.mkdirSync(takeover, { recursive: true });
+    fs.writeFileSync(p, JSON.stringify({ pid: process.pid + 1, host: os.hostname() }));
+    const opts = { isAlive: () => false };
+    const old = new Date(Date.now() - 3600e3);
+    fs.writeFileSync(marker, JSON.stringify({ host: os.hostname(), pid: process.pid, at: old.toISOString() }));
+    fs.utimesSync(marker, old, old);
+    assert.equal(tryPullLock(dir, "tiny", opts), null);
+    fs.writeFileSync(marker, JSON.stringify({ host: os.hostname(), pid: -1, at: new Date().toISOString() }));
+    const release = tryPullLock(dir, "tiny", opts);
+    assert.ok(release);
+    release();
+    assert.deepEqual(fs.readdirSync(path.dirname(p)), []);
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
 test("pullLock: rejects pre-aborted signals without locking and aborts promptly during pollMs", async () => {
   const dir = tmp();
   try {
