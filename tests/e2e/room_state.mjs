@@ -7,6 +7,7 @@
 //   node tests/e2e/room_state.mjs                         every scenario
 //   node tests/e2e/room_state.mjs --only leftout,rejoin   some of them
 //
+//   invite         keyboard users can open the invite from each room code or button and land back on it.
 //   leftout        a laptop and a phone-size window join a room whose creator holds the whole model
 //                  ("For speed", the default split): neither is dealt layers. Each shows the chat (not
 //                  a Loading card stuck at 0%) with the "Not needed" note and gets an answer; the
@@ -66,7 +67,7 @@ import { loadPlaywright, chromiumPath, GPU_ARGS, serveRepo } from "./engine_synt
 
 const argv = process.argv.slice(2);
 const arg = (k, d) => { const i = argv.indexOf("--" + k); return i >= 0 ? argv[i + 1] : d; };
-const ONLY = new Set((arg("only", "leftout,leftout-guest,leftout-lost-hello,rejoin,duplicate,takeover,hijack,slowstart,fresh,autoadd,restart,refforge,loaddrop-back,loaddrop-gone,hostgone,hostreload,hostgone-loading")).split(","));
+const ONLY = new Set((arg("only", "invite,leftout,leftout-guest,leftout-lost-hello,rejoin,duplicate,takeover,hijack,slowstart,fresh,autoadd,restart,refforge,loaddrop-back,loaddrop-gone,hostgone,hostreload,hostgone-loading")).split(","));
 const ROOT = path.resolve(new URL(".", import.meta.url).pathname, "../..");
 const PORT = +arg("port", 8191), SIG = PORT + 1;
 const MODEL_KEY = "qwen3.8-27b";
@@ -249,6 +250,28 @@ async function ask(p, text, ms = 180000) {
 const closeAll = async () => { for (const c of ctxs.splice(0)) await c.close().catch(() => {}); };
 
 // ---------------------------------------------------------------- scenarios
+async function invite() {
+  const host = await device("host");
+  await openRoom([[host, "host", 12]]);
+  const focused = (selector) => host.evaluate((s) => document.activeElement === document.querySelector(s), selector);
+  for (const selector of ["#room-badge", "#share-btn", "#side-code", "[data-invite]"]) {
+    await host.focus(selector);
+    const ready = await focused(selector);
+    check(`invite: ${selector} takes keyboard focus`, ready);
+    if (!ready) continue;
+    await host.keyboard.press("Enter");
+    await host.waitForSelector("#share-close");
+    check("invite: focus enters the sheet", await focused("#share-close"));
+    await host.keyboard.press(selector === "[data-invite]" ? "Enter" : "Escape");
+    await host.waitForSelector("#share", { state: "hidden" });
+    check(`invite: focus returns to ${selector}`, await focused(selector));
+  }
+  await host.click("[data-invite]");
+  await host.evaluate(() => { document.getElementById("side-room").hidden = true; });
+  await host.keyboard.press("Escape");
+  check("invite: the header button takes focus if the picker went away", await focused("#share-btn"));
+}
+
 async function leftout(label, gbs, { loseHello = false } = {}) {
   const desk = await device("desk"), laptop = await device("laptop", { loseHello }), phone = await device("phone", { size: { width: 390, height: 844 } });
   const tabs = { desk, laptop, phone };
@@ -589,7 +612,7 @@ async function loaddrop(label, { hostGB, workerGB, back }) {
 
 let code = 1;
 try {
-  for (const [name, fn] of [["leftout", () => leftout("leftout", [12, 8, 8])], ["leftout-guest", () => leftout("leftout-guest", [8, 12, 8])],
+  for (const [name, fn] of [["invite", invite], ["leftout", () => leftout("leftout", [12, 8, 8])], ["leftout-guest", () => leftout("leftout-guest", [8, 12, 8])],
     ["leftout-lost-hello", () => leftout("leftout-lost-hello", [8, 12, 8], { loseHello: true })], ["rejoin", rejoin], ["duplicate", duplicate], ["takeover", takeover], ["hijack", hijack], ["slowstart", slowstart], ["fresh", fresh], ["autoadd", autoadd], ["restart", restart], ["refforge", refforge], ["hostgone", () => hostleft("hostgone")], ["hostreload", () => hostleft("hostreload", { reload: true })], ["hostgone-loading", () => hostleft("hostgone-loading", { loading: true })],
     ["loaddrop-back", () => loaddrop("loaddrop-back", { hostGB: 24, workerGB: 12, back: true })],
     ["loaddrop-gone", () => loaddrop("loaddrop-gone", { hostGB: 24, workerGB: 12, back: false })]]) {
