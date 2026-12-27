@@ -1001,11 +1001,11 @@ function enterRoom() {
   document.body.classList.add("in-room");
   roomSince = performance.now();
   $("compute-open").hidden = false;
-  $("room-badge").textContent = formatCode(roomCode);
-  $("room-badge").setAttribute("aria-label", `Room ${spokenCode(roomCode)}: invite a device`);
+  for (const b of [$("room-badge"), $("side-code")]) {
+    b.textContent = formatCode(roomCode);
+    b.setAttribute("aria-label", `Room ${spokenCode(roomCode)}: invite a device`);
+  }
   $("room-h").textContent = `Room ${formatCode(roomCode)}`;
-  $("side-code").textContent = formatCode(roomCode);
-  $("side-code").addEventListener("click", openShare);
   $("ap-qr").innerHTML = qrSVG(roomLink(), { size: 112 });
   // Chat | Code shows from the lobby on, so a visitor who came for Code sees where it is; Code stays
   // off (codeGate) until a model is running (?mock=code: at once, there is no model)
@@ -2651,7 +2651,10 @@ function copyRoomLink() {
   if (!navigator.clipboard) { toast("room code: " + formatCode(roomCode)); return; }
   navigator.clipboard.writeText(url).then(() => toast("join link copied")).catch(() => { navigator.clipboard.writeText(formatCode(roomCode)); toast("room code copied"); });
 }
-function openShare() {
+let shareOpener = null;
+function openShare(e) {
+  e.preventDefault();
+  shareOpener = e.currentTarget;
   const url = roomLink();
   $("share-qr").innerHTML = qrSVG(url, { size: 220 });
   $("share-url").textContent = url;
@@ -2666,9 +2669,7 @@ function openShare() {
   $("share").hidden = false;
   $("share-close").focus({ preventScroll: true });
 }
-$("room-badge").addEventListener("click", openShare);
-$("share-btn").addEventListener("click", openShare);
-for (const b of document.querySelectorAll("[data-invite]")) b.addEventListener("click", (e) => { e.preventDefault(); openShare(); });
+for (const b of document.querySelectorAll("#room-badge, #side-code, #share-btn, [data-invite]")) b.addEventListener("click", openShare);
 // the overlays (Invite, Room card, Room over, Leave) are modal: while one is open, the page behind it is
 // inert, so Tab cycles inside the sheet and nothing behind the blur takes focus or clicks
 const overlays = [...document.querySelectorAll(".overlay")];
@@ -2696,7 +2697,12 @@ function syncModal() {
 for (const o of [...overlays, $("compute-screen")].filter(Boolean)) new MutationObserver(syncModal).observe(o, { attributes: true, attributeFilter: ["hidden"] });
 // a closed sheet hands focus back to its opener, or, if another sheet is still up, leaves it for later
 function focusBack(el) { if (overlays.some((o) => !o.hidden)) modalReturn = el; else el.focus({ preventScroll: true }); }
-function closeShare() { $("share").hidden = true; syncModal(); if (document.body.classList.contains("in-room")) focusBack($("share-btn")); }
+function closeShare() {
+  $("share").hidden = true; syncModal();
+  // The picker (and its invite buttons) may have disappeared while the sheet was up.
+  const back = shareOpener; shareOpener = null;
+  if (document.body.classList.contains("in-room")) focusBack(back?.getClientRects().length ? back : $("share-btn"));
+}
 $("share-close").addEventListener("click", closeShare);
 $("share").addEventListener("click", (e) => { if (e.target === $("share")) closeShare(); });
 $("room-over-close").addEventListener("click", () => { $("room-over").hidden = true; });

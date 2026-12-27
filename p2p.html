@@ -750,7 +750,7 @@
   #ap-qr svg { display: block; width: 96px; height: 96px; }
   .ap-inv { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 6px; }
   .ap-code { line-height: 1; }
-  #side-code { font: 500 26px/1 var(--mono); letter-spacing: .16em; color: var(--accent-text); cursor: pointer; }
+  #side-code { background: none; border: 0; padding: 0; font: 500 26px/1 var(--mono); letter-spacing: .16em; color: var(--accent-text); cursor: pointer; }
   .ap-inv .side-hint { font-size: 12px; line-height: 1.45; }
   .ap-btns { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 4px; }
   .ap-btns button { font: 500 12px/1 var(--sans); padding: 8px 11px; border-radius: 8px; }
@@ -2148,7 +2148,7 @@
           <div id="ap-qr" aria-hidden="true"></div>
           <div class="ap-inv">
             <h3 class="ap-k"><span>Invite more devices</span></h3>
-            <p class="ap-code"><span id="side-code" title="Invite a device">----</span></p>
+            <p class="ap-code"><button id="side-code" type="button" title="Invite a device">----</button></p>
             <p class="side-hint" id="side-hint">Scan it, or type the code on another device. Each device adds the memory it gives.</p>
             <div class="ap-btns"><button type="button" id="ap-copy">Copy link</button><button type="button" data-invite>Full-size QR</button></div>
           </div>
