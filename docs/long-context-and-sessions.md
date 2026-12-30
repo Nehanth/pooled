@@ -249,8 +249,32 @@ and brings `id` back from a GPU slot, from disk, or starts it fresh. Past `gpuSl
 sessions, the least recently used go to OPFS (`exportSlot`, no switch needed); `persist()` saves
 the active one; `close(id)` forgets one. Switching is exact: `tests/e2e/sessions_synth.mjs`
 interleaves three sessions with one spare slot (one goes to disk and back) and compares every
-logit with the same sessions decoded uninterrupted. This is time-sharing: one session computes at
-a time. Batching several sessions through one pass is still on the list.
+logit with the same sessions decoded uninterrupted.
+
+For plain decode on one engine, submit one token per session together. Each promise
+returns that session's logits, ready for its own sampler.
+
+```js
+const [a, b] = await Promise.all([sessions.decode("a", tokenA), sessions.decode("b", tokenB)]);
+```
+
+Use a string or safe integer ID and an integer token in the vocabulary. Numeric
+and string IDs remain distinct on disk. Keys for numbers and punctuation are now
+escaped, so old files under sanitized names are not reused for those IDs.
+The manager groups calls made in the same turn. Repeated IDs, explicit switches and
+the GPU slot budget split batches. Await outstanding calls before using the engine directly.
+A full dense Qwen35 engine with flash attention, fused DeltaNet and 64-lane cooperative
+GEMV shares projections, FFNs and the head. Each column keeps its own position, KV,
+convolution window and recurrent state. The active session stays on the engine and the
+other slots grow as needed. One frame is reserved for shared work, so a four-column
+engine handles up to three sessions. Other configurations use ordinary slot switching
+to preserve the reduction order. This API does not run speculative steps or change
+how WebRTC peers send activations.
+
+A full context rejects the batch before any token advances. A disk session that
+was evicted needs an explicit `switchTo` to restart. If readback fails after GPU
+submission, the affected IDs are marked failed. Call `close` on them before
+starting fresh. Other parked sessions remain usable.
 
 ## Disk cache (OPFS)
 
@@ -356,7 +380,7 @@ each chosen expert once per token today), timing on real hardware.
    stream the copy part by part (today a device reads its whole part into memory to write it).
 3. Stable prompt rendering for agents: done in part (#73: compaction is stable and the system
    prompt stays cached); a compaction still prefills everything after the system prompt once.
-4. Several sessions at once: per-session KV / state slots batched through one pass (design:
+4. Extend single-engine session batches to multiple peers with per-column positions (design:
    research/tabby-next-2026-09.md §2).
 5. Pipelined speculative windows across devices (Mesh-LLM keeps several verifies in flight;
    design: research/tabby-next-2026-09.md §1).

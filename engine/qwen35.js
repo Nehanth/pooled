@@ -33,12 +33,12 @@ const LF_PIPES = {
 // Every Qwen35Engine method that reads or writes the sequence state, other than forwardTokenIds: each first drops
 // a decode-ahead step forwardTokenIds may have queued (_settleAhead)
 const AHEAD_SETTLE = ["reset", "exportState", "exportSlot", "importState", "saveSlot", "loadSlot", "dropSlot", "stateSignature", "_readParts",
-  "forwardToken", "prefillTokens", "prefillToken", "prefillHidden", "embedRun", "runHidden", "headFromHidden", "headFromHiddenIds",
+  "forwardSessions", "forwardToken", "prefillTokens", "prefillToken", "prefillHidden", "embedRun", "runHidden", "headFromHidden", "headFromHiddenIds",
   "embedRunBatch", "runHiddenBatch", "headBatch", "headBatchIds", "verifyN", "specStep", "specStepDrafts", "mtpRun", "headAhead",
   "keepAhead", "dropAhead", "setHidden", "ffnOnly", "_readback", "moeGroupStats"];
 // The methods that run layers or hand the sequence state out: after a disk read failed part way through a step
 // (_failed, see _diskWait) they refuse until reset() (or importState / loadSlot: the whole sequence state replaced)
-const FAILED_REFUSE = ["forwardToken", "forwardTokenIds", "prefillTokens", "prefillToken", "prefillHidden", "embedRun", "runHidden",
+const FAILED_REFUSE = ["forwardSessions", "forwardToken", "forwardTokenIds", "prefillTokens", "prefillToken", "prefillHidden", "embedRun", "runHidden",
   "embedRunBatch", "runHiddenBatch", "verifyN", "specStep", "specStepDrafts", "mtpRun", "headAhead", "ffnOnly", "exportState", "exportSlot", "saveSlot"];
 
 // Prefill GEMM operand precision (docs/research/prefill-f16-subgroup.md):
@@ -1654,21 +1654,27 @@ export class Qwen35Engine {
         if (this.fuseProj && L.mvBA) this._dop(p, L.mvBA);
         else { this._dop(p, L.mvBeta); this._dop(p, L.mvAlpha); }
       }
-      if (!cv) this._d(p, "dn_conv", L.bgConv, D.convDim);
-      if (LF.dn && this.dnFuse && L.bgDeltaGnp) this._d(p, "dn_delta_gnp", L.bgDeltaGnp, D.nVH * 128, 128);   // pre + delta + gated norm
-      else {
+      this._decodeDn(p, L, cv);
+      this._dop(p, L.mvOut);
+      if (!L.mvOut.acc) this._d(p, "add_res", this.bgAddTmp, D.dim);
+      if (p !== this._pp) p.end();
+    }
+    this._encodeFFN(enc, L);
+  }
+
+  // Keep the exact single-token recurrence (including fusion choices) for each session.
+  _decodeDn(p, L, cv) {
+    const D = this.dims;
+    if (!cv) this._d(p, "dn_conv", L.bgConv, D.convDim);
+    if (this.layerFuse.dn && this.dnFuse && L.bgDeltaGnp) this._d(p, "dn_delta_gnp", L.bgDeltaGnp, D.nVH * 128, 128);   // pre + delta + gated norm
+    else {
       this._d(p, "dn_pre", L.bgPre, 128, 128);      // gates + L2(q,k) fused
       if (this.dnFuse) this._d(p, "dn_delta_gn", L.bgDeltaGn, D.nVH * 128, 128);
       else {
         this._d(p, "dn_delta", L.bgDelta, D.nVH * 128, 128);
         this._d(p, "dn_gatenorm", L.bgGateNorm, D.nVH * 128, 128);
       }
-      }
-      this._dop(p, L.mvOut);
-      if (!L.mvOut.acc) this._d(p, "add_res", this.bgAddTmp, D.dim);
-      if (p !== this._pp) p.end();
     }
-    this._encodeFFN(enc, L);
   }
 
   // The FFN half of a layer (post-attention norm, then the dense or MoE FFN, residual added).
@@ -2239,14 +2245,8 @@ export class Qwen35Engine {
     // a merged batched op must keep the row grouping of every kernel width it can run at
     const batchWidths = [this.NC, ...[8, 4].filter((W) => this.NC > W)];
     const batchOK = (f) => batchWidths.every((W) => Qwen35Engine._rowsKeep(f.lens, this._rowsFor(W)));
-    this.layerB = (this.mtpLayer ? [...this.layers, this.mtpLayer] : this.layers).map((L) => {
-      const bgNormC = (w, c) => this._bg2res(this.pipes.rmsnorm,
-        [slice(B.x, c), { buffer: w.buf }, slice(B.xn, c), { buffer: this.uDim }]);
-      const mc = {
-        norm1: this._bg2res(this.pipes.rmsnorm_mc, [whole(B.x), { buffer: L.attnNorm.buf }, whole(B.xn), mcU(D.dim, st(B.x), st(B.xn))]),
-        norm2: this._bg2res(this.pipes.rmsnorm_mc, [whole(B.x), { buffer: L.postNorm.buf }, whole(B.xn), mcU(D.dim, st(B.x), st(B.xn))]),
-        addTmp: this._bg2res(this.pipes.add_res_mc, [whole(B.x), whole(B.tmpDim), mcU(D.dim, st(B.x), st(B.tmpDim))]),
-      };
+    // Rebind just the stateful middle of a layer to a single session's column.
+    this._bindState = (L, whole, mc = {}) => {
       if (L.isFull) Object.assign(mc, {
         qsplit: this._bg2res(this.pipes.qsplit_mc, [whole(B.qFull), whole(B.q), whole(B.gAttn), mcU(0, st(B.qFull), st(B.q), st(B.gAttn)), dn]),
         qNorm: this._bg2res(this.pipes.head_norm_mc, [whole(B.q), { buffer: L.qNorm.buf }, mcU(D.nH, st(B.q))]),
@@ -2288,6 +2288,17 @@ export class Qwen35Engine {
         gatenorm: this._bg2res(this.pipes.dn_gatenorm_mc, [whole(B.dOut), whole(B.z), { buffer: L.ssmNorm }, whole(B.gated),
           mcU(0, st(B.dOut), st(B.z), st(B.gated)), dn]),
       });
+      return mc;
+    };
+    this.layerB = (this.mtpLayer ? [...this.layers, this.mtpLayer] : this.layers).map((L) => {
+      const bgNormC = (w, c) => this._bg2res(this.pipes.rmsnorm,
+        [slice(B.x, c), { buffer: w.buf }, slice(B.xn, c), { buffer: this.uDim }]);
+      const mc = {
+        norm1: this._bg2res(this.pipes.rmsnorm_mc, [whole(B.x), { buffer: L.attnNorm.buf }, whole(B.xn), mcU(D.dim, st(B.x), st(B.xn))]),
+        norm2: this._bg2res(this.pipes.rmsnorm_mc, [whole(B.x), { buffer: L.postNorm.buf }, whole(B.xn), mcU(D.dim, st(B.x), st(B.xn))]),
+        addTmp: this._bg2res(this.pipes.add_res_mc, [whole(B.x), whole(B.tmpDim), mcU(D.dim, st(B.x), st(B.tmpDim))]),
+      };
+      this._bindState(L, whole, mc);
       const dense = !L.moe || (L.shared && !L.fused);   // the (unfused) shared expert is an ordinary gated FFN
       const R = {
         mc,
@@ -2401,7 +2412,7 @@ export class Qwen35Engine {
   // the recurrent kernels save their state after each non-final column so a
   // rejected speculative suffix can be rolled back.
   // routeOnly (grouped prefill, fused MoE layers): stop after moe_route; _prefillGrouped runs the experts
-  _encodeLayerBatch(enc, i, basePos, nCols = this.NC, snapshotDN = false, routeOnly = false) {
+  _encodeLayerBatch(enc, i, basePos, nCols = this.NC, snapshotDN = false, routeOnly = false, sessions = null) {
     const D = this.dims, L = i < this.layers.length ? this.layers[i] : this.mtpLayer, LB = this.layerB[i], B = this.B, M = LB.mc;
     const G = this.gemmOn && this.gemm !== false && nCols === this.NC;   // full-width pass: GEMM needs transposed activations
     if (L.isFull) {
@@ -2413,7 +2424,8 @@ export class Qwen35Engine {
         this._dop(p, oq, nCols);
         if (this.fuseProj && LB.kv && !this._gemmAt(ok, nCols) && !this._gemmAt(ov, nCols)) this._dop(p, LB.kv, nCols);
         else { this._dop(p, ok, nCols); this._dop(p, ov, nCols); }
-        this._encAttnGlue(p, M, nCols);
+        if (sessions) this._sessionMiddle(p, i, sessions, true);
+        else this._encAttnGlue(p, M, nCols);
         if (p !== this._ppB) p.end();
       }
       if (!this.flash) for (let c = 0; c < nCols; c++) {
@@ -2422,7 +2434,7 @@ export class Qwen35Engine {
       }
       {
         const p = this._ppB || enc.beginComputePass();
-        this._encAttnCore(p, LB, M, basePos, nCols);
+        if (!sessions) this._encAttnCore(p, LB, M, basePos, nCols);
         if (G) this._dop(p, this.xposeAttnOut);
         this._dop(p, LB.o, nCols);
         if (!LB.o.acc) this._dMC(p, "add_res_mc", M.addTmp, D.dim, 64, nCols);
@@ -2439,7 +2451,10 @@ export class Qwen35Engine {
       // full-width prefill keeps qkv and z on the GEMM, which has no merged form
       if (this.fuseProj && LB.qz && !this._gemmAt(oqkv, nCols) && !this._gemmAt(oz, nCols)) this._dop(p, LB.qz, nCols);
       else { this._dop(p, oqkv, nCols); this._dop(p, oz, nCols); }
-      this._encDnMid(p, LB, M, nCols, !!nba);
+      if (sessions) {
+        if (!nba) this._encDnBA(p, LB, nCols);
+        this._sessionMiddle(p, i, sessions, false);
+      } else this._encDnMid(p, LB, M, nCols, !!nba);
       if (G) this._dop(p, this.xposeGated);
       this._dop(p, LB.out, nCols);
       if (!LB.out.acc) this._dMC(p, "add_res_mc", M.addTmp, D.dim, 64, nCols);
@@ -2466,6 +2481,21 @@ export class Qwen35Engine {
       if (!LB.down.acc) this._dMC(p, "add_res_mc", M.addTmp, D.dim, 64, nCols);
       if (p !== this._ppB) p.end();
     }
+  }
+
+  // Projections and FFNs share weights across the batch. Only the position-dependent
+  // attention and recurrent updates see a one-column frame and private state.
+  _sessionMiddle(pass, i, sessions, attention) {
+    try {
+      for (const [c, session] of sessions.entries()) {
+        this._mcCommon = this.bgCommonB[c + 1];
+        const M = session.bindings[i];
+        if (attention) {
+          this._encAttnGlue(pass, M, 1);
+          this._encAttnCore(pass, this.layerB[i], M, session.pos, 1);
+        } else this._decodeDn(pass, M, false);
+      }
+    } finally { this._mcCommon = null; }
   }
 
   // ---- pieces of a batched layer pass, shared by _encodeLayerBatch and the wide prefill ----
@@ -2943,6 +2973,98 @@ export class Qwen35Engine {
     await q.onSubmittedWorkDone();
   }
 
+  // Frame zero carries the shared projection width. Reserve one further frame per
+  // session, avoiding the full-width prefill GEMM's different reduction order.
+  get sessionWidth() {
+    // The batched GEMV uses 64 lanes. A different single-token reduction
+    // tree can change even greedy logits, so leave those devices sequential.
+    return this.hasEmbed && this.hasHead && this.flash && this.dnFuse && !this.moe &&
+      this.mvVariant === "coop" && this.coopWG === 64 ? this.NC - 1 : 1;
+  }
+
+  // Promote a copy-only checkpoint to writable storage lazily. Grow KV capacity
+  // geometrically, keeping exportSlot / loadSlot limited to the used prefix.
+  _sessionColumn(slot, col) {
+    const state = slot || this;
+    if (state.bindings && state.column === col && state.pos < state.capacity) return state;
+    const buffers = new Map();
+    if (slot && !(slot.capacity > slot.pos)) {
+      const capacity = Math.min(this.maxSeq, Math.max(16, slot.pos * 2));
+      const enc = this.device.createCommandEncoder();
+      const used = this._stateParts(slot.pos);
+      const next = this._stateParts(capacity).map(({ bytes }, i) => {
+        const old = slot.bufs[i];
+        if (old.size >= bytes && (old.usage & GPUBufferUsage.STORAGE)) return old;
+        const buf = this.device.createBuffer({ size: bytes, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST });
+        if (used[i].bytes) enc.copyBufferToBuffer(old, 0, buf, 0, used[i].bytes);
+        return buf;
+      });
+      this.device.queue.submit([enc.finish()]);
+      slot.bufs.forEach((buf, i) => { if (buf !== next[i]) buf.destroy(); });
+      slot.bufs = next;
+      slot.capacity = capacity;
+    }
+    if (slot) this._stateParts(slot.pos).forEach(({ buf }, i) => buffers.set(buf, slot.bufs[i]));
+    const slice = (b) => ({ buffer: b.buf, offset: col * b.stride + (b.off || 0), size: b.n * 4 });
+    state.bindings = this.layers.map((L) => {
+      const layer = { ...L };
+      for (const key of ["S", "convState", "kCache", "vCache", "kScale", "vScale"])
+        if (buffers.has(L[key])) layer[key] = buffers.get(L[key]);
+      if (L.isFull) return this._bindState(layer, slice);
+      const B = this.B, bind = (name, ...args) => this._bg2res(this.pipes[name],
+        [...args.map((b) => b.stride ? slice(b) : { buffer: b }), { buffer: this.dnBuf }]);
+      return {
+        bgConv: bind("dn_conv", B.qkv, L.convW, layer.convState, B.convOut),
+        bgPre: bind("dn_pre", B.alpha, B.betaRaw, L.dtBias, L.ssmA, B.beta, B.decay, B.convOut),
+        bgDeltaGn: bind("dn_delta_gn", B.convOut, B.beta, B.decay, layer.S, B.z, L.ssmNorm, B.gated),
+        bgDeltaGnp: L.bgDeltaGnp && bind("dn_delta_gnp", B.convOut, B.betaRaw, B.alpha, L.dtA, layer.S, B.z, L.ssmNorm, B.gated),
+      };
+    });
+    state.column = col;
+    if (!slot) state.capacity = this.maxSeq;
+    return state;
+  }
+
+  // Column zero advances the active session. The rest advance parked GPU slots
+  // in place, without copying their entire histories back and forth each token.
+  async forwardSessions(ids, names) {
+    const n = ids.length;
+    if (n < 2 || n > this.sessionWidth || names.length !== n - 1 || new Set(names).size !== names.length)
+      throw new Error("invalid session batch");
+    if (ids.some((id) => !Number.isInteger(id) || id < 0 || id >= this.dims.vocab)) throw new Error("invalid session token");
+    const slots = names.map((name) => this.slots?.get(name));
+    if (slots.some((s) => !s || s.reading)) throw new Error("session slot missing or busy");
+    if ([this, ...slots].some((s) => s.pos >= this.maxSeq)) throw new Error("session context full");
+    if (!this.B) this._initBatch();
+    this._pre = this._snapNow = null;
+    const sessions = [null, ...slots].map((slot, c) => this._sessionColumn(slot, c));
+    const q = this.device.queue;
+    q.writeBuffer(this.frameBufsB[0], 0, new Uint32Array([0, 1, n, 0]));
+    for (const [c, { pos }] of sessions.entries()) {
+      q.writeBuffer(this.frameBufsB[c + 1], 0, new Uint32Array([pos, pos + 1, 1, 0]));
+      q.writeBuffer(this.B.x.buf, c * this.B.x.stride, this._embedRowF32(ids[c]));
+    }
+    const enc = this.device.createCommandEncoder();
+    const pass = this._ppB = enc.beginComputePass();
+    try {
+      for (let i = 0; i < this.layers.length; i++) this._encodeLayerBatch(enc, i, 0, n, false, false, sessions);
+    } finally { this._ppB = null; }
+    this._encodeBatchHead(enc, pass, n);
+    for (const [c, s] of sessions.entries())
+      enc.copyBufferToBuffer(this.B.x.buf, c * this.B.x.stride, c ? s.bufs.at(-1) : this.x, 0, this.dims.dim * 4);
+    q.submit([enc.finish()]);
+    for (const s of sessions) s.pos++;
+    try { return await this._readBatchHead(n); }
+    catch (error) {
+      // The GPU has already updated the recurrence. A retry must not silently
+      // consume the same token twice. Only a reset or a new checkpoint is safe.
+      this._failed = error;
+      for (const name of names) this.dropSlot(name);
+      throw Object.assign(new Error("session readback failed, close affected sessions", { cause: error }),
+        { sessionsInvalid: true });
+    }
+  }
+
   async _runBatchAndRead(basePos, n = this.NC) {
     const { dim } = this.dims;
     let enc = this.device.createCommandEncoder();
@@ -2995,16 +3117,23 @@ export class Qwen35Engine {
   // in B.x so the draft head can read them by column.
   async headBatch(hs, n = hs ? hs.length / this.dims.dim : this.NC) {
     if (!this.B) this._initBatch();
-    const { dim, vocab } = this.dims;
+    const { dim } = this.dims;
     if (hs) for (let c = 0; c < n; c++) this.device.queue.writeBuffer(this.B.x.buf, c * this.B.x.stride, hs.subarray(c * dim, (c + 1) * dim));
     this.device.queue.writeBuffer(this.frameBufsB[0], 0, new Uint32Array([this.pos, this.pos + 1, n, 0]));
     const enc = this.device.createCommandEncoder();
-    const p = enc.beginComputePass();
+    this._encodeBatchHead(enc, enc.beginComputePass(), n);
+    this.device.queue.submit([enc.finish()]);
+    return this._readBatchHead(n);
+  }
+  _encodeBatchHead(enc, p, n) {
+    const { vocab } = this.dims;
     this._dMC(p, "rmsnorm_mc", this.bgFinalNormMC, 256, 256, n);
     this._dop(p, this.headB, n);
     p.end();
     for (let c = 0; c < n; c++) enc.copyBufferToBuffer(this.B.logits.buf, c * this.B.logits.stride, this.stageLogitsN, c * vocab * 4, vocab * 4);
-    this.device.queue.submit([enc.finish()]);
+  }
+  async _readBatchHead(n) {
+    const { vocab } = this.dims;
     await this.stageLogitsN.mapAsync(GPUMapMode.READ, 0, n * vocab * 4);
     const all = new Float32Array(this.stageLogitsN.getMappedRange(0, n * vocab * 4)).slice();
     this.stageLogitsN.unmap();
