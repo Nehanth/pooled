@@ -107,3 +107,23 @@ Deno.test("a failed singleton blocks queued retries until close, even without OP
   engine.forwardToken = forward;
   equal(await s.decode("a", 3), "3");
 });
+
+Deno.test("invalid GPU slot budgets are rejected", () => {
+  for (const budget of [-1, 0.5, NaN]) {
+    try { fixture(budget); }
+    catch (error) { if (error instanceof RangeError) continue; throw error; }
+    throw new Error("accepted invalid budget");
+  }
+});
+
+Deno.test("a failed disk removal during close preserves the parked GPU state", async () => {
+  const { s, engine } = fixture();
+  engine.exportState = () => engine.state;
+  await s.decode("a", 1);
+  await s.persist();
+  await s.decode("b", 2);
+  s.cache.remove = async () => { throw new Error("disk busy"); };
+  const [close] = await Promise.allSettled([s.close("a")]);
+  equal(close.reason.message, "disk busy");
+  equal(await s.decode("a", 3), "13");
+});

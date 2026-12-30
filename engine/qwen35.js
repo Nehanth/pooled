@@ -3031,8 +3031,10 @@ export class Qwen35Engine {
     const n = ids.length;
     if (n < 2 || n > this.sessionWidth || names.length !== n - 1 || new Set(names).size !== names.length)
       throw new Error("invalid session batch");
-    if (ids.some((id) => !Number.isInteger(id) || id < 0 || id >= this.dims.vocab)) throw new Error("invalid session token");
-    const slots = names.map((name) => this.slots?.get(name));
+    for (const id of ids) {
+      if (!Number.isInteger(id) || id < 0 || id >= this.dims.vocab) throw new Error("invalid session token");
+    }
+    const slots = Array.from(names, (name) => this.slots?.get(name));
     if (slots.some((s) => !s || s.reading)) throw new Error("session slot missing or busy");
     if ([this, ...slots].some((s) => s.pos >= this.maxSeq)) throw new Error("session context full");
     if (!this.B) this._initBatch();

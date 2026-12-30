@@ -48,6 +48,11 @@ for (const id of [0, 1, 2]) {
 const active = sessions.active, before = engine.pos;
 const parked = engine.slots.get(sessions._slot(0));
 const saved = parked.pos;
+const sparse = [1, 2];
+delete sparse[1];
+const [bad] = await Promise.allSettled([engine.forwardSessions(sparse, [sessions._slot(0)])]);
+if (bad.reason?.message !== "invalid session token" || engine.pos !== before || parked.pos !== saved)
+  throw new Error("sparse input reused a previous embedding");
 parked.pos = engine.maxSeq;
 const pair = () => Promise.allSettled([sessions.decode(0, 2), sessions.decode(active, 3)]);
 const full = await pair();

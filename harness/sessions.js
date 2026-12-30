@@ -14,6 +14,7 @@ export class Sessions {
   // engine: Qwen35Engine (or anything with saveSlot / loadSlot / dropSlot / exportSlot /
   // importState / reset / pos). gpuSlots: sessions kept on the GPU besides the active one.
   constructor(engine, { gpuSlots = 2, cache = null, prefix = "tabby" } = {}) {
+    if (!Number.isSafeInteger(gpuSlots) || gpuSlots < 0) throw new RangeError("gpuSlots must be a nonnegative integer");
     this.e = engine; this.gpuSlots = gpuSlots; this.prefix = prefix;
     this.cache = cache || new StateCache({ dirName: prefix + "-sessions" });
     this.active = null;
@@ -137,8 +138,8 @@ export class Sessions {
   // for the active session.
   close(id) { return this._queue(() => this._close(id)); }
   async _close(id) {
-    if (this.where.get(id) === "gpu") this.e.dropSlot(this._slot(id));
     if (this.where.get(id) === "disk" || this.persisted.has(id)) await this.cache.remove(this._key(id));
+    if (this.where.get(id) === "gpu") this.e.dropSlot(this._slot(id));
     this.persisted.delete(id);
     this.where.delete(id); this.used.delete(id);
     if (this.active === id) { this.active = null; this.e.reset(); }
