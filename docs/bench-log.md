@@ -29,14 +29,15 @@ shader-f16 available). Mac = user's MacBook, Chrome, staging site.
 
 | Hardware and runtime | Model | Base → batch | Serial tok/s | Batched tok/s | Total throughput |
 |---|---|---|---:|---:|---:|
-| Intel UHD Graphics (CML GT2), Linux, Deno 2.9.10 Vulkan | synthetic Qwen35, Q4_0, 8 layers, dim 1024, FFN 2048 | 328dc62 → 9855561 | 42.39 | 54.60 | 1.29× |
+| Intel UHD Graphics (CML GT2), Linux, Deno 2.9.10 Vulkan | synthetic Qwen35, Q4_0, 8 layers, dim 1024, FFN 2048 | 328dc62 → 14e5d50 | 42.69 | 54.59 | 1.28× |
 
 Generate with `node tests/e2e/synth.mjs --dim 1024 --inter 2048 --eos-at 1000`.
 Run `deno run --unstable-webgpu --allow-read benchmarks/bench_sessions.js`, adding
 `--serial` for the base checkout with the same benchmark and fixture. Two concurrent
 greedy streams, 64-lane GEMV. Serial starts with the active session to switch once
 per pair. Median of ten 32-pair windows per mode, eight warmup pairs per process,
-in serial/batch/batch/serial order. Includes sampling and slot transitions, excludes
+in serial/batch/batch/serial order. The windows ranged from 40.41 to 43.92 tok/s
+serial and 50.40 to 56.17 batched. Includes sampling and slot transitions, excludes
 load and prompt prefill. Single device, no network or real-model speed claim.
 
 ## Standard prompts
