@@ -127,3 +127,19 @@ Deno.test("a failed disk removal during close preserves the parked GPU state", a
   equal(close.reason.message, "disk busy");
   equal(await s.decode("a", 3), "13");
 });
+
+Deno.test("close distinguishes OPFS deletion failure from an already absent file", async () => {
+  const { s, engine, disk } = fixture();
+  engine.exportState = () => engine.state;
+  await s.decode("a", 1);
+  await s.persist();
+  await s.decode("b", 2);
+  s.cache.remove = async () => false;
+  s.cache.has = (key) => disk.has(key);
+  const [close] = await Promise.allSettled([s.close("a")]);
+  equal(close.status, "rejected");
+  equal(await s.decode("a", 3), "13");
+  disk.clear();
+  await s.close("a");
+  equal(await s.decode("a", 4), "4");
+});

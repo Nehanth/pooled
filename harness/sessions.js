@@ -138,7 +138,12 @@ export class Sessions {
   // for the active session.
   close(id) { return this._queue(() => this._close(id)); }
   async _close(id) {
-    if (this.where.get(id) === "disk" || this.persisted.has(id)) await this.cache.remove(this._key(id));
+    if (this.where.get(id) === "disk" || this.persisted.has(id)) {
+      const key = this._key(id);
+      // OPFS returns false for both missing files and unsuccessful deletions.
+      if (await this.cache.remove(key) === false && await this.cache.has?.(key))
+        throw new Error("session checkpoint could not be removed");
+    }
     if (this.where.get(id) === "gpu") this.e.dropSlot(this._slot(id));
     this.persisted.delete(id);
     this.where.delete(id); this.used.delete(id);

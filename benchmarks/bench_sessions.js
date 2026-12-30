@@ -33,4 +33,4 @@ for (let r = 0; r < 5; r++) {
   for (let i = 0; i < 32; i++) await step();
   rates.push(64000 / (performance.now() - start));
 }
-console.log(serial ? "serial" : "batch", rates, "median total tok/s", rates.sort((a, b) => a - b)[2], "final tokens", tokens);
+console.log(serial ? "serial" : "batch", rates, "median total tok/s", [...rates].sort((a, b) => a - b)[2], "final tokens", tokens);

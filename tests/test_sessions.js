@@ -35,7 +35,7 @@ function check(row, id, step) {
   tokens[id] = argmax(row);
 }
 for (let i = 0; i < steps; i++) {
-  const ids = i % 2 ? [1, 0, 2] : [0, 1, 2];
+  const ids = (i >> 1) % 2 ? [1, 0, 2] : [0, 1, 2];
   const rows = await Promise.all(ids.map((id) => sessions.decode(id, tokens[id])));
   rows.forEach((row, c) => check(row, ids[c], i));
 }

@@ -1173,9 +1173,7 @@ export class Qwen35Engine {
         R.mvBeta = mv(R.wBeta, this.xn, this.betaRaw, nVH, dim);
         R.mvAlpha = mv(R.wAlpha, this.xn, this.alpha, nVH, dim);
         R.mvOut = coop ? mv(R.wOut, this.gated, this.x, dim, dInner, true) : mv(R.wOut, this.gated, this.tmpDim, dim, dInner);
-        R.bgConv = this._bg(this.pipes.dn_conv, 1, [this.qkv, R.convW, R.convState, this.convOut, this.dnBuf]);
         R.bgGates = this._bg(this.pipes.dn_gates, 1, [this.alpha, this.betaRaw, R.dtBias, R.ssmA, this.beta, this.decay, this.dnBuf]);
-        R.bgPre = this._bg(this.pipes.dn_pre, 1, [this.alpha, this.betaRaw, R.dtBias, R.ssmA, this.beta, this.decay, this.convOut, this.dnBuf]);
         R.bgL2Q = this._bg2(this.pipes.dn_l2, [
           { buffer: this.convOut, offset: 0, size: keyDim * 4 },
           { buffer: this.uNKH }, { buffer: this.dnBuf }]);
@@ -1189,13 +1187,12 @@ export class Qwen35Engine {
           { buffer: this.beta }, { buffer: this.decay },
           { buffer: R.S }, { buffer: this.dOut }, { buffer: this.dnBuf }]);
         R.bgGateNorm = this._bg(this.pipes.dn_gatenorm, 1, [this.dOut, this.z, R.ssmNorm, this.gated, this.dnBuf]);
-        R.bgDeltaGn = this._bg(this.pipes.dn_delta_gn, 1, [this.convOut, this.beta, this.decay, R.S, this.z, R.ssmNorm, this.gated, this.dnBuf]);
         // layerFuse.dn: [dt bias | A] in one buffer, so dn_delta_gnp fits in 8 storage bindings
         if (this.pipes.dn_delta_gnp && dState === 128 && L.dtBias.data && L.ssmA.data && L.dtBias.data.length === nVH && L.ssmA.data.length === nVH) {
           const dtA = new Float32Array(2 * nVH); dtA.set(L.dtBias.data, 0); dtA.set(L.ssmA.data, nVH);
           R.dtA = this._buf(dtA, GPUBufferUsage.STORAGE);
-          R.bgDeltaGnp = this._bg(this.pipes.dn_delta_gnp, 1, [this.convOut, this.betaRaw, this.alpha, R.dtA, R.S, this.z, R.ssmNorm, this.gated, this.dnBuf]);
         }
+        Object.assign(R, this._bindDecodeDn(R));
         // layerFuse.conv: the qkv GEMV (merged [qkv | z] when fuseProj) with dn_conv in its epilogue
         if (coop) {
           const cvOp = (w, y, dOut) => {
@@ -1660,6 +1657,18 @@ export class Qwen35Engine {
       if (p !== this._pp) p.end();
     }
     this._encodeFFN(enc, L);
+  }
+
+  // Single-token activations are buffers or views. For a session they are
+  // aligned slices of the batch scratch, with the same shader binding order.
+  _bindDecodeDn(L, B = this, resource = Qwen35Engine._res) {
+    const bind = (name, ...args) => this._bg2res(this.pipes[name], [...args, this.dnBuf].map(resource));
+    return {
+      bgConv: bind("dn_conv", B.qkv, L.convW, L.convState, B.convOut),
+      bgPre: bind("dn_pre", B.alpha, B.betaRaw, L.dtBias, L.ssmA, B.beta, B.decay, B.convOut),
+      bgDeltaGn: bind("dn_delta_gn", B.convOut, B.beta, B.decay, L.S, B.z, L.ssmNorm, B.gated),
+      bgDeltaGnp: L.dtA && bind("dn_delta_gnp", B.convOut, B.betaRaw, B.alpha, L.dtA, L.S, B.z, L.ssmNorm, B.gated),
+    };
   }
 
   // Keep the exact single-token recurrence (including fusion choices) for each session.
@@ -3011,14 +3020,7 @@ export class Qwen35Engine {
       for (const key of ["S", "convState", "kCache", "vCache", "kScale", "vScale"])
         if (buffers.has(L[key])) layer[key] = buffers.get(L[key]);
       if (L.isFull) return this._bindState(layer, slice);
-      const B = this.B, bind = (name, ...args) => this._bg2res(this.pipes[name],
-        [...args.map((b) => b.stride ? slice(b) : { buffer: b }), { buffer: this.dnBuf }]);
-      return {
-        bgConv: bind("dn_conv", B.qkv, L.convW, layer.convState, B.convOut),
-        bgPre: bind("dn_pre", B.alpha, B.betaRaw, L.dtBias, L.ssmA, B.beta, B.decay, B.convOut),
-        bgDeltaGn: bind("dn_delta_gn", B.convOut, B.beta, B.decay, layer.S, B.z, L.ssmNorm, B.gated),
-        bgDeltaGnp: L.bgDeltaGnp && bind("dn_delta_gnp", B.convOut, B.betaRaw, B.alpha, L.dtA, layer.S, B.z, L.ssmNorm, B.gated),
-      };
+      return this._bindDecodeDn(layer, this.B, (b) => b.stride ? slice(b) : Qwen35Engine._res(b));
     });
     state.column = col;
     if (!slot) state.capacity = this.maxSeq;
