@@ -20,7 +20,7 @@ export class Sessions {
     this.active = null;
     this.where = new Map();   // id -> "gpu" | "disk" | "failed"
     this.used = new Map();    // id -> last use (for LRU)
-    this.persisted = new Set();   // explicit disk copies of active or parked sessions
+    this.persisted = new Set();   // disk copies to remove on close
     this.clock = 0;
     this.tail = Promise.resolve();
     this.stats = { gpuHits: 0, diskHits: 0, fresh: 0, spills: 0 };
@@ -109,8 +109,12 @@ export class Sessions {
     else { this.e.reset(); from = "new"; this.stats.fresh++; }
     this.where.delete(id);
     this.active = id;
-    if (state) await this.cache.remove(this._key(id));
-    if (w === "disk") this.persisted.delete(id);
+    // A restored checkpoint may survive a failed delete. Keep tracking it
+    // until close, even if the cache rejects instead of returning false.
+    if (state) {
+      this.persisted.add(id);
+      if (await this._removeCheckpoint(id)) this.persisted.delete(id);
+    }
     await this._spill();
     return from;
   }
@@ -134,16 +138,17 @@ export class Sessions {
     await this.cache.put(this._key(this.active), await this.e.exportState(), { id: this.active });
     this.persisted.add(this.active);
   }
+  async _removeCheckpoint(id) {
+    const key = this._key(id);
+    // OPFS returns false for both missing files and unsuccessful deletions.
+    return await this.cache.remove(key) !== false || !(await this.cache.has?.(key));
+  }
   // Forget a session everywhere. Its file goes wherever the session is: persist() also writes one
   // for the active session.
   close(id) { return this._queue(() => this._close(id)); }
   async _close(id) {
-    if (this.where.get(id) === "disk" || this.persisted.has(id)) {
-      const key = this._key(id);
-      // OPFS returns false for both missing files and unsuccessful deletions.
-      if (await this.cache.remove(key) === false && await this.cache.has?.(key))
-        throw new Error("session checkpoint could not be removed");
-    }
+    if ((this.where.get(id) === "disk" || this.persisted.has(id)) && !await this._removeCheckpoint(id))
+      throw new Error("session checkpoint could not be removed");
     if (this.where.get(id) === "gpu") this.e.dropSlot(this._slot(id));
     this.persisted.delete(id);
     this.where.delete(id); this.used.delete(id);

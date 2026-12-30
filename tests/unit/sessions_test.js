@@ -143,3 +143,18 @@ Deno.test("close distinguishes OPFS deletion failure from an already absent file
   await s.close("a");
   equal(await s.decode("a", 4), "4");
 });
+
+Deno.test("close retries a restored checkpoint that could not be deleted", async () => {
+  const { s, disk } = fixture(0);
+  await s.decode("a", 1);
+  await s.decode("b", 2);
+  const remove = s.cache.remove;
+  s.cache.remove = async () => false;
+  s.cache.has = (key) => disk.has(key);
+  equal(await s.decode("a", 3), "13");
+  equal(disk.size, 2);
+  s.cache.remove = remove;
+  await s.close("a");
+  equal(disk.size, 1);
+  equal(await s.decode("b", 4), "24");
+});
