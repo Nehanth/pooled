@@ -158,3 +158,20 @@ Deno.test("close retries a restored checkpoint that could not be deleted", async
   equal(disk.size, 1);
   equal(await s.decode("b", 4), "24");
 });
+
+Deno.test("restore enforces the GPU budget even if checkpoint cleanup throws", async () => {
+  const { s, disk } = fixture(0);
+  await s.decode("a", 1);
+  await s.decode("b", 2);
+  const remove = s.cache.remove;
+  s.cache.remove = async () => { throw new Error("remove failed"); };
+  const [restore] = await Promise.allSettled([s.decode("a", 3)]);
+  equal(restore.reason.message, "remove failed");
+  equal(s.where.get("b"), "disk");
+  equal(disk.size, 2);
+  s.cache.remove = remove;
+  equal(await s.decode("a", 3), "13");
+  await s.close("a");
+  equal(disk.size, 1);
+  equal(await s.decode("b", 4), "24");
+});

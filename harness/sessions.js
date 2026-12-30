@@ -111,11 +111,12 @@ export class Sessions {
     this.active = id;
     // A restored checkpoint may survive a failed delete. Keep tracking it
     // until close, even if the cache rejects instead of returning false.
-    if (state) {
-      this.persisted.add(id);
-      if (await this._removeCheckpoint(id)) this.persisted.delete(id);
-    }
-    await this._spill();
+    try {
+      if (state) {
+        this.persisted.add(id);
+        if (await this._removeCheckpoint(id)) this.persisted.delete(id);
+      }
+    } finally { await this._spill(); }
     return from;
   }
   // keep at most gpuSlots parked sessions on the GPU; the least recently used go to disk
