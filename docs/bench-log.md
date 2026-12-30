@@ -25,6 +25,20 @@ shader-f16 available). Mac = user's MacBook, Chrome, staging site.
 | Sep 4 | **Prefill GEMM** (roadmap 02): row-stationary Q4_0 GEMM at 16 batch columns, split-K pinned per shape, `_dop` ladder GEMM→b8→b4 | — | 9.0–9.2 (unchanged) | 15.4–15.9 (unchanged, K=5 at 16 cols) | | pass-level 34.6 → **56.7** (1.64×); end-to-end `bench.js` 30.2 → **43.7** (1.45×) | | | ffn_down + ssm_out are Q8_0 ⇒ stay on the GEMV; Q8 variant is the next lever |
 | Sep 4 | Width-dependent rows per workgroup for the b8/b4 twins | — | | 12.8 → 15.4 at 16 cols | | | | | fixed the decode regression the 16-column width introduced; twins byte-identical to native-width kernels (`tests/test_twins.js`) |
 
+## Two sessions on one engine (#72)
+
+| Hardware and runtime | Model | Base → batch | Serial tok/s | Batched tok/s | Total throughput |
+|---|---|---|---:|---:|---:|
+| Intel UHD Graphics (CML GT2), Linux, Deno 2.9.10 Vulkan | synthetic Qwen35, Q4_0, 8 layers, dim 1024, FFN 2048 | 328dc62 → 9855561 | 42.39 | 54.60 | 1.29× |
+
+Generate with `node tests/e2e/synth.mjs --dim 1024 --inter 2048 --eos-at 1000`.
+Run `deno run --unstable-webgpu --allow-read benchmarks/bench_sessions.js`, adding
+`--serial` for the base checkout with the same benchmark and fixture. Two concurrent
+greedy streams, 64-lane GEMV. Serial starts with the active session to switch once
+per pair. Median of ten 32-pair windows per mode, eight warmup pairs per process,
+in serial/batch/batch/serial order. Includes sampling and slot transitions, excludes
+load and prompt prefill. Single device, no network or real-model speed claim.
+
 ## Standard prompts
 
 Room numbers are only comparable when the prompt is the same. Use these, verbatim, and name the prompt in the row. Token counts are for Qwen 3.8 27B's tokenizer, text only; the chat template adds about 9 tokens.
