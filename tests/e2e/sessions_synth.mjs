@@ -31,7 +31,7 @@ async function pageMain({ n }) {
   const start = async (ids) => { await eng.prefillTokens(ids.slice(0, -1)); return argmax(await eng.forwardToken(ids[ids.length - 1])); };
   const decode = async (t, k) => { const logs = []; for (let i = 0; i < k; i++) { const lg = await eng.forwardToken(t); logs.push(lg); t = argmax(lg); } return { logs, next: t }; };
   const ref = {};
-  for (const [id, ids] of Object.entries(prompts)) { eng.reset(); ref[id] = (await decode(await start(ids), 2 * n)).logs; }
+  for (const [id, ids] of Object.entries(prompts)) { eng.reset(); ref[id] = (await decode(await start(ids), 4 * n)).logs; }
 
   const cache = new StateCache({ dirName: "test-sessions", budgetBytes: 1e9 }); await cache.clear();
   const S = new Sessions(eng, { gpuSlots: 1, cache, prefix: "t" });
@@ -44,11 +44,20 @@ async function pageMain({ n }) {
     froms.push(id + ":" + await S.switchTo(id));
     const r = await decode(next[id], n); got[id].push(...r.logs); next[id] = r.next;
   }
+  // Resume from both OPFS and GPU. Rotate the pairs to force a spill after
+  // in-place batched updates. Each session participates in two rounds.
+  if (eng.sessionWidth < 2) throw new Error("expected batched session support");
+  for (const pair of [["A", "B"], ["C", "A"], ["B", "C"]]) {
+    for (let i = 0; i < n; i++) {
+      const rows = await Promise.all(pair.map((id) => S.decode(id, next[id])));
+      pair.forEach((id, c) => { got[id].push(rows[c]); next[id] = argmax(rows[c]); });
+    }
+  }
   let ok = !errs.length;
   for (const id of Object.keys(prompts)) {
     const same = got[id].length === ref[id].length && got[id].every((l, i) => l.every((x, j) => Object.is(x, ref[id][i][j])));
     ok = ok && same;
-    say(`${same ? "PASS" : "FAIL"} session ${id}: ${2 * n} tokens across switches == uninterrupted`);
+    say(`${same ? "PASS" : "FAIL"} session ${id}: ${4 * n} tokens across switches and batches == uninterrupted`);
   }
   const st = S.stats;
   const both = st.diskHits >= 1 && st.gpuHits >= 1;

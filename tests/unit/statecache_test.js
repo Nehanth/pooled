@@ -286,12 +286,12 @@ Deno.test("Sessions: no file is left behind once a session is loaded, persisted 
   eq(await c.remove("nothing"), false);
 });
 
-Deno.test("Sessions: ids with odd characters get safe, distinct-enough cache keys", async () => {
+Deno.test("Sessions: ids with odd characters get safe, distinct cache keys", async () => {
   const { e, c, S } = sessions(0);
   await S.switchTo("proj/x y"); e.feed(7);
   await S.switchTo("other");
   const keys = (await c.entries()).map((x) => x.key);
-  eq(keys, ["t-proj_x_y"]);
+  eq(keys, ["t-proj~002fx~0020y"]);
   eq(await S.switchTo("proj/x y"), "disk");
   eq(e.toks, [7]);
 });

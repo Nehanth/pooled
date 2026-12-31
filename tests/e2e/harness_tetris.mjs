@@ -212,7 +212,10 @@ try {
 
   // ---- host: Code mode, a new project, the scripted model
   check("host sees the Code tab", await host.isVisible("#mode-code"));
-  check("peer has no Code tab before the host starts", !(await peer.isVisible("#mode-code")));
+  await peer.waitForSelector("#mode-bar", { state: "visible", timeout: 10000 });
+  check("peer sees the Code tab", await peer.isVisible("#mode-code"));
+  check("peer starts in Chat", await peer.getAttribute("#mode-chat", "aria-selected") === "true");
+  check("peer: Code pane is hidden", !(await peer.isVisible("#code-pane")));
   await host.click("#mode-code");
   await host.waitForSelector("#code-project:not([hidden])", { timeout: 15000 });
   check("chat is hidden in Code mode", !(await host.isVisible("#ai-row")) && await host.isVisible("#code-log"));
@@ -311,8 +314,8 @@ try {
   const hostRev = +(/rev (\d+)/.exec(H.state)?.[1] || 0);
 
   // ---- peer asserts
-  await peer.waitForSelector("#mode-code", { state: "visible", timeout: 10000 });
-  check("peer: the Code tab appeared with a dot", await peer.evaluate(() => document.getElementById("mode-code").classList.contains("fresh")));
+  await peer.waitForSelector("#mode-code.fresh", { state: "visible", timeout: 10000 });
+  check("peer stays in Chat when the Code tab shows a dot", await peer.getAttribute("#mode-chat", "aria-selected") === "true");
   await peer.click("#mode-code");
   await peer.waitForFunction(() => document.querySelectorAll("#code-log .cm-tool").length >= 6 && document.querySelector("#code-log .cm-stats"), null, { timeout: 15000 });
   const P = await peer.evaluate(() => ({
